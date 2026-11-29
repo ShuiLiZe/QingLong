@@ -1,20 +1,37 @@
 # -*- coding: utf-8 -*-
 """
-中国联通 Python 版 v1.1.2
+中国联通 Python 版 v1.2.1
 
 包含以下功能:
 1. 首页签到 (话费红包/积分)
 2. 联通祝福 (各类抽奖)
 3. 天天领现金 (每日打卡/立减金)
-4. 权益超市 (任务/抽奖/领奖/全局库存缓存)
+4. 权益超市 (普通任务/浇花/积分任务/抽奖/领奖)
 5. 安全管家 (日常任务/积分领取)
-6. 联通云盘 (家乡打卡/重复清理)
+6. 联通云盘 (电影活动/家乡打卡/海岛逐浪应援/重复清理)
 7. 联通阅读 (自动获取书籍/心跳阅读/抽奖/查红包)
 8. 联通爱听 (JF积分任务/自动签到/任务完成/积分查询)
 9. 沃云手机 (签到/任务/抽奖)
 10. 区域专区 (自动识别安徽超级星期五/辽宁福利魔方/新疆/河南/云南执行特有任务)
+11. 王卡十周年 (签到/浏览任务/拾光豆抽奖)
+12. 11月客户日 (翻牌挑战/分享次数/抽奖)
 
 更新说明:
+
+### 20261123
+v1.2.1:
+- 优化登录与独立代理，失效凭证自动跳过。
+- 更新云盘、云手机、权益超市、农场及积分商城任务。
+- 新增王卡周年、个人成长季和11月客户日活动。
+- 补齐阅读积分与领奖流程，增加任务去重及121秒上报间隔。
+- 代理改为可选：未配置时直连；配置后仅走代理，失效不回退直连。
+
+### 20261001
+v1.2.0:
+- 更新家乡打卡和云手机活动，新增海岛逐浪应援。
+- 完善阅读积分任务，优化云盘查询模式。
+- 清理失效活动，优化领奖流程。
+- 权益超市：移除已下线的会员中心积分任务，运行时增加下线提示。
 
 ### 20260711
 v1.1.2:
@@ -31,31 +48,29 @@ v1.1.1:
 - 联通云盘：优化芒果权益领取后的延迟重试。
 - 联通云盘：修复抽奖次数查询与自动抽奖请求头。
 
-### 20260526
-v1.1.0:
-- 沃云手机：重构任务模块，升级全新接口并支持最新积分抽奖与时长获取。
-- 沃云手机：统一任务日志输出，减少重复任务列表打印。
-- 联通爱听：重构 JF 积分任务中心链路，支持签到、任务完成与积分查询，并优化接口响应日志展示。
-
 配置说明:
 1. 账号变量 (chinaUnicomCookie):
-   赋值方式有三种:
-   a. 填账号密码 (自动获取Token - 推荐):
-      export chinaUnicomCookie="18600000000#123456"
-   b. 填Token#AppId (免密模式 - 推荐):
+   a. Token#AppId (推荐):
       export chinaUnicomCookie="a3e4c1ff2xxxxxxxxx#912d30xxxxxx"
-   c. 仅填Token (旧模式):
+   b. 仅填Token (旧模式):
       export chinaUnicomCookie="a3e4c1ff2xxxxxxxxx"
-   (多账号用 & 或 换行 隔开)
+   c. 仅填手机号 (需已有未过期的本地Token缓存):
+      export chinaUnicomCookie="18600000000"
+   账号密码登录已失效，请使用有效Token。
+   多账号用 & 或 换行 隔开；青龙请在环境变量中填写，不要将 export 行写入脚本。
 
-2. 代理设置 (可选):
+2. 代理设置 (可选，未配置时直连；配置后无可用代理则跳过，禁止回退直连):
    export UNICOM_PROXY_API="你的代理提取链接" (支持 JSON/TXT 格式，自动识别)
    export UNICOM_PROXY_TYPE="socks5" (可选 http 或 socks5，默认 socks5)
+   export UNICOM_PROXY_MAX_FETCH="3" (每账号每次运行最多提取次数，仅本账号在有效期内复用)
 
 3. 特殊功能设置:
    export UNICOM_GRAB_AMOUNT="5"          : (可选) 抢兑面额 (默认5，自动匹配含"5元"或"5话费"的奖品)
    export UNICOM_TEST_MODE="query"        : (可选) 仅查询模式，跳过任务执行只查询资产
    export UNICOM_AH_FRIDAY_AMOUNT="50"    : (可选) 安徽超级星期五抢红包面额 (如50=抢50元红包, 不填则不执行)
+   export USE_WX_HOST="1"                : (可选) 助理积分使用已登录微信的桥接服务，默认关闭
+   export WX_HOST="192.168.100.1:8001"    : (可选) 微信桥接服务地址，青龙需能访问
+   export UNICOM_CUSTOMER_STORY="你的联通使用故事" : (可选) 客户日投稿，不填则跳过，不授权公开发布
 
 定时规则建议 (Cron):
 0 58 9,17 * * * (抢兑专用: 需 sign_config.run_grab_coupon=True，建议提前2分钟启动，脚本自动精准等待)
@@ -64,7 +79,7 @@ v1.1.0:
 
 From: YaoHuo8648
 Email: zheyizzf@188.com
-Update: 2026.06.07
+Update: 2026.11.23
 """
 import os
 import sys
@@ -79,7 +94,8 @@ import logging
 import requests
 import uuid
 import string
-from datetime import datetime
+from datetime import datetime, timedelta
+from threading import Lock
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except:
@@ -87,10 +103,14 @@ except:
 from urllib.parse import urlparse, parse_qs, urlencode, unquote, quote
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
-from Crypto.Cipher import AES, PKCS1_v1_5
+from Crypto.Cipher import AES, PKCS1_v1_5, PKCS1_OAEP
+from Crypto.Hash import SHA256
 from Crypto.PublicKey import RSA
 from Crypto.Util.Padding import pad, unpad
-SCRIPT_VERSION = "v1.1.2"
+SCRIPT_VERSION = "v1.2.1"
+ONLINE_URL = "https://loginxx.10010.com/mobileService/onLine.htm"
+ONLINE_VERSION = "iphone_c@13.0100"
+ONLINE_UA = "ChinaUnicom4.x/13.1 (com.chinaunicom.mobilebusiness; build:14; iOS 16.6.0) Alamofire/4.7.3 unicom{version:iphone_c@13.0100}"
 # ========================================
 # 全局配置 (globalConfig)
 # true=开启, false=关闭
@@ -104,7 +124,10 @@ globalConfig = {
     "enable_woread": False,        # 联通阅读
     "enable_security": True,      # 安全管家
     "enable_ltyp": True,          # 联通云盘
+    "enable_kcard": True,         # 王卡十周年
+    "enable_customer_day": True,  # 2026年11月客户日
     "enable_market": True,        # 权益超市 (🔺总开关, 必须开启内部功能才能运行)
+    "enable_jfmall": True,        # 积分商城 (领取、九宫格及积分抽奖)
     "enable_aiting": True,        # 联通爱听
     "enable_wostore": True,       # 沃云手机
     "enable_regional": True,      # 区域专区
@@ -118,9 +141,14 @@ globalConfig = {
     # --- 🛒 权益超市内部细分开关 (按需修改到这里) ---
     "market_config": {
         "run_task": True,         # False = 关闭做任务(浏览/分享)
-        "run_member_center": True, # False = 关闭浏览会员中心得积分
         "run_draw": True,         # True  = 开启抽奖
         "run_claim": True,       # True  = 开启自动领奖(建议开启, 不领白不领)
+    },
+
+    "jfmall_config": {
+        "run_claim": True,
+        "run_draw": True,
+        "run_points": True,       # 最多 jfPointMax 次，默认3次，每次消耗接口标明的积分
     },
 
     # --- 🏷️ 区域专区内部细分开关 ---
@@ -137,11 +165,6 @@ COMMON_CONSTANTS = {
     "MARKET_H5_UA": "Mozilla/5.0 (Linux; Android 10; MI 8 Build/QKQ1.190828.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.7499.146 Mobile Safari/537.36; unicom{version:android@11.0802,desmobile:0};devicetype{deviceBrand:Xiaomi,deviceModel:MI 8}",
     "APP_VERSION": "android@11.0802",
 }
-MARKET_MEMBER_CENTER_PAGE_ID = "s782351687947921408"
-MARKET_MEMBER_CENTER_DISTRIBUTE_ID = "D1161369893988319232"
-MARKET_MEMBER_CENTER_PARTNERS_ID = "1703"
-MARKET_MEMBER_CENTER_CLIENT_TYPE = "marketUnicom"
-MARKET_MEMBER_CENTER_TASK_CODE = "s769153426294495232"
 XJ_ACTIVITY_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 XJ_ACTIVITY_YEAR = os.environ.get("XJ_ACTIVITY_YEAR", str(datetime.now().year))
 XJ_ACTIVITY_MONTH = os.environ.get("XJ_ACTIVITY_MONTH", XJ_ACTIVITY_MONTHS[datetime.now().month - 1])
@@ -163,15 +186,7 @@ WOCARE_ACTIVITIES = [
 	{"name": "大转盘", "id": 3},
 	{"name": "盲盒抽奖", "id": 4}
 ]
-AITING_BASE_URL = "https://pcc.woread.com.cn"
-AITING_SIGN_KEY_APPKEY = "7ZxQ9rT3wE5sB2dF"
-AITING_SIGN_KEY_API = "woread!@#qwe1234"
-AITING_SIGN_KEY_REQUERTID = "46iCw24ewAZbNkK6"
-AITING_CLIENT_KEY = "1"
-AITING_AES_KEY = "j2K81755sxV12wFx"
-AITING_AES_IV = "16-Bytes--String"
 WOREAD_KEY = "woreadst^&*12345"
-ADDREADTIME_AES_KEY = "UNS#READDAY39COM"
 YUNNAN_LIFE_BASE_URL = "https://wsm.wx.yn10010.com"
 YUNNAN_LIFE_ACT_ID = "47191519589909"
 YUNNAN_LIFE_SIGN_SALT = "ltynsh@sd23kjkgj2mbnfa0"
@@ -196,15 +211,14 @@ AH_FRIDAY_SECKILL_TIMES = int(os.environ.get("UNICOM_AH_FRIDAY_TIMES", "50") or 
 AH_FRIDAY_INTERVAL = float(os.environ.get("UNICOM_AH_FRIDAY_INTERVAL", "0.3") or "0.3")
 WOSTORE_CLOUD_ACTIVITY_CODE = os.environ.get("UNICOM_WOSTORE_ACTIVITY_CODE", "Points_Obtain_2507")
 WOSTORE_CLOUD_SIGN_CODE = os.environ.get("UNICOM_WOSTORE_SIGN_CODE", "Points_Sign_2507")
-WOSTORE_CLOUD_LOGIN_ACTIVITY_ID = os.environ.get("UNICOM_WOSTORE_LOGIN_ACTIVITY_ID", "HD2026033000125")
-WOSTORE_CLOUD_ACTIVITY_CODES = [x.strip() for x in os.environ.get("UNICOM_WOSTORE_ACTIVITY_CODES", "Points_Obtain_2507,Points_Obtain_2506,Points_Obtain_2505,Points_Obtain_2504").split(",") if x.strip()]
-WOSTORE_CLOUD_LOTTERY_CODES = [x.strip() for x in os.environ.get("UNICOM_WOSTORE_LOTTERY_CODES", "Points_Obtain_2507,Points_Obtain_2506,Points_Obtain_2505,Points_Obtain_2504").split(",") if x.strip()]
+WOSTORE_CLOUD_LOGIN_ACTIVITY_ID = os.environ.get("UNICOM_WOSTORE_LOGIN_ACTIVITY_ID", "HD2026092100322")
+WOSTORE_CLOUD_ACTIVITY_CODES = [x.strip() for x in os.environ.get("UNICOM_WOSTORE_ACTIVITY_CODES", WOSTORE_CLOUD_ACTIVITY_CODE).split(",") if x.strip()]
 # 云手机抽奖专用活动码 (与任务/签到码不同): activityCode=主抽奖, activityCode2=第二抽奖
-WOSTORE_LOTTERY_ACTIVITY_CODES = [x.strip() for x in os.environ.get("UNICOM_WOSTORE_LOTTERY_ACTIVITY_CODES", "HD2026062200218,Lottery_251201").split(",") if x.strip()]
+WOSTORE_LOTTERY_ACTIVITY_CODES = [x.strip() for x in os.environ.get("UNICOM_WOSTORE_LOTTERY_ACTIVITY_CODES", "HD2026092100322,Lottery_251201").split(",") if x.strip()]
 WOSTORE_POINTS_ACT_CODE = os.environ.get("UNICOM_WOSTORE_POINTS_ACT_CODE", "Points_Exchange_2507")
 WOSTORE_POINTS_GOODS_ID_10 = os.environ.get("UNICOM_WOSTORE_POINTS_GOODS_ID_10", "2026031010")
 WOSTORE_POINTS_GOODS_ID_1 = os.environ.get("UNICOM_WOSTORE_POINTS_GOODS_ID_1", "2026031001")
-WOSTORE_POINTS_STOP_PRIZE = os.environ.get("UNICOM_WOSTORE_POINTS_STOP_PRIZE", "7天体验卡")
+WOSTORE_POINTS_STOP_PRIZE = os.environ.get("UNICOM_WOSTORE_POINTS_STOP_PRIZE", "7天")
 WOSTORE_POINTS_MAX_DRAW = max(int(os.environ.get("UNICOM_WOSTORE_POINTS_MAX_DRAW", "1") or "1"), 0)
 # 云盘家乡打卡活动 (上传图片抽奖)
 HOMETOWN_ENABLE = os.environ.get("UNICOM_HOMETOWN_ENABLE", "1").strip() not in ("0", "false", "False", "")
@@ -212,7 +226,8 @@ HOMETOWN_MOBILE_KEY = os.environ.get("UNICOM_HOMETOWN_MOBILE_KEY", "CBWGjFHjZdhT
 HOMETOWN_AES_IV = os.environ.get("UNICOM_HOMETOWN_AES_IV", "wNSOYIB1k1DjY5lA")
 HOMETOWN_LOTTERY_SECRET = os.environ.get("UNICOM_HOMETOWN_LOTTERY_SECRET", "s8Hf3LqP9xN2vM5bR7tY1wZ4cA6eG0K")
 HOMETOWN_OPEN_ACTIVITY_ID = os.environ.get("UNICOM_HOMETOWN_OPEN_ACTIVITY_ID", "MjU=")
-HOMETOWN_LOTTERY_ACTIVITY_ID = os.environ.get("UNICOM_HOMETOWN_LOTTERY_ACTIVITY_ID", "MzA=")
+HOMETOWN_LOTTERY_ACTIVITY_ID = os.environ.get("UNICOM_HOMETOWN_LOTTERY_ACTIVITY_ID", "Mzg=")
+ISLAND_ACTIVITY_ID = "NDA="
 HOMETOWN_MATERIAL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unicom_hometown_material.jpg")
 # 家乡打卡上传素材: 服务端不校验内容/大小, 内置最小合法 JPEG (1x1 白点) 即可通过
 HOMETOWN_MATERIAL_BYTES = base64.b64decode(
@@ -259,7 +274,7 @@ def response_summary(data):
     meta = data.get("meta")
     source = meta if isinstance(meta, dict) else data
     code = source.get("code") or source.get("resultCode") or source.get("rsp_code")
-    msg = source.get("message") or source.get("msg") or source.get("desc") or source.get("resultMsg") or source.get("rsp_desc")
+    msg = source.get("message") or source.get("msg") or source.get("dsc") or source.get("desc") or source.get("resultMsg") or source.get("rsp_desc")
     if msg:
         return str(msg)
     if code:
@@ -278,7 +293,7 @@ class FailoverSession:
         return getattr(self._session, name)
 
     def _should_failover(self, err_msg):
-        if not os.environ.get("UNICOM_PROXY_API"):
+        if not os.environ.get("UNICOM_PROXY_API", "").strip():
             return False
         err_lower = err_msg.lower()
         return any(kw.lower() in err_lower for kw in self.RETRIABLE_KEYWORDS)
@@ -289,22 +304,27 @@ class FailoverSession:
         data = kwargs.get("data")
         return hasattr(data, "read")
 
-    def request(self, method, url, **kwargs):
+    def request(self, method, url, *, allow_replay=True, **kwargs):
+        if not self._owner.configure_proxy():
+            raise requests.exceptions.ProxyError('账号没有可用的独立代理，禁止直连')
+        self._session.trust_env = False
+        proxies = dict(self._owner.session.proxies)
+        self._session.proxies.clear()
+        self._session.proxies.update(proxies)
+        kwargs['proxies'] = proxies
         try:
             return self._session.request(method, url, **kwargs)
         except Exception as e:
-            if self._should_failover(str(e)) or (os.environ.get("UNICOM_PROXY_API") and isinstance(e, requests.exceptions.RequestException)):
+            if self._should_failover(str(e)) or (os.environ.get("UNICOM_PROXY_API", "").strip() and isinstance(e, requests.exceptions.RequestException)):
                 self._owner.log(f"⚠️ [自动故障转移] {url} 请求异常: {e}")
-                err_str = str(e).lower()
-                is_ssl_or_proxy_err = any(x in err_str for x in ("ssleof", "unexpected_eof", "sslerror", "socks", "proxyerror"))
-                if is_ssl_or_proxy_err:
-                    self._owner.log("⚠️ [自动故障转移] 检测到 SSL 或代理严重异常，强制拉取新 IP...")
-                    self._owner.configure_proxy()
-                else:
-                    self._owner.failover_proxy()
+                if not allow_replay:
+                    return None
+                if not self._owner.failover_proxy():
+                    return None
                 if self._has_streaming_payload(kwargs):
                     raise
                 try:
+                    kwargs['proxies'] = dict(self._owner.session.proxies)
                     return self._session.request(method, url, **kwargs)
                 except Exception as retry_err:
                     self._owner.log(f"⚠️ [自动故障转移] {url} 重试仍异常: {retry_err}")
@@ -317,14 +337,28 @@ class FailoverSession:
     def post(self, url, **kwargs):
         return self.request("POST", url, **kwargs)
 
+    def head(self, url, **kwargs):
+        kwargs.setdefault('allow_redirects', False)
+        return self.request('HEAD', url, **kwargs)
+
 class UserService:
     wocare_available = True
+    _proxy_lock = Lock()
+    _proxy_owners = {}
+    _wx_openid_map = None
 
     def __init__(self, index, config_str):
         self.index = index
         self.valid = False
+        self.login_error = ""
+        self.login_token_invalid = False
         self.notify_logs = []
+        self._proxy_cache = None
+        self._proxy_fetch_count = 0
+        self._proxy_last_failure = 0
+        self._proxy_expires = 0
         raw_session = requests.Session()
+        raw_session.trust_env = False
         import socket
 
         class SourceAddressAdapter(HTTPAdapter):
@@ -404,69 +438,90 @@ class UserService:
                     return extract(data['result'])
         except:
             pass
-        m = re.search(r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})[:\s\t]+(\d{1,5})', text)
+        m = re.fullmatch(r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})[:\s\t]+(\d{1,5})(?:\s+(\S+)\s+(\S+))?', text.strip().splitlines()[0] if text.strip() else '')
         if m:
-            return {'ip': m.group(1), 'port': int(m.group(2)), 'user': '', 'pass': ''}
+            return {'ip': m.group(1), 'port': int(m.group(2)), 'user': m.group(3) or '', 'pass': m.group(4) or ''}
         return None
 
     def configure_proxy(self):
-        proxy_api = os.environ.get("UNICOM_PROXY_API")
+        proxy_api = os.environ.get("UNICOM_PROXY_API", "").strip()
         if not proxy_api:
-            return
+            self.session.proxies.clear()
+            self.session._session.trust_env = False
+            return True
         proxy_type = os.environ.get("UNICOM_PROXY_TYPE", "socks5").lower()
-        max_retries = 5
-        for attempt in range(1, max_retries + 1):
-            try:
-                if attempt > 1:
-                    self.log(f"🔄 [第{attempt}次] 重试获取代理IP ({proxy_type})...")
-                    time.sleep(2)
-                else:
-                    self.log(f"正在获取代理IP (模式: {proxy_type})...")
-                res = requests.get(proxy_api, timeout=10)
-                if res.status_code != 200:
-                    self.log(f"⚠️ 获取代理失败: HTTP {res.status_code}")
-                    continue
-                proxy_info = self._parse_proxy_response(res.text)
-                if not proxy_info:
-                    preview = res.text[:100] + "..." if len(res.text) > 100 else res.text
-                    self.log(f"❌ 提取失败: 无法识别代理格式 (内容: {preview})")
-                    continue
-                ip, port = proxy_info['ip'], proxy_info['port']
-                user, pwd = proxy_info['user'], proxy_info['pass']
-                if user and pwd:
-                    proxy_url = f"{proxy_type}://{quote(user)}:{quote(pwd)}@{ip}:{port}"
-                    log_msg = f"{proxy_type}://***:***@{ip}:{port}"
-                else:
-                    proxy_url = f"{proxy_type}://{ip}:{port}"
-                    log_msg = proxy_url
-                self.log(f"🔍 提取成功: {log_msg}")
-                test_proxies = {"http": proxy_url, "https": proxy_url}
+        if proxy_type == 'socks5':
+            proxy_type = 'socks5h'
+        cache_key = (proxy_api, proxy_type)
+        with UserService._proxy_lock:
+            cached = self._proxy_cache
+            if cached and cached['key'] == cache_key and cached['expires'] > time.time():
+                self.session.proxies.clear()
+                self.session.proxies.update(cached['proxies'])
+                self._proxy_expires = cached['expires']
+                self.session._session.trust_env = False
+                return True
+            budget = max(1, safe_int(os.environ.get('UNICOM_PROXY_MAX_FETCH', '3'), 3))
+            if self._proxy_fetch_count >= budget or time.time() - self._proxy_last_failure < 30:
+                self.log("本账号代理提取已达上限或处于失败冷却期，禁止直连")
+                return False
+            while self._proxy_fetch_count < budget:
+                self._proxy_fetch_count += 1
+                fetched_at = time.time()
                 try:
-                    requests.get("https://www.baidu.com", proxies=test_proxies, timeout=3)
-                    self.session.proxies.update(test_proxies)
-                    self.log("✅ 代理连通性测试通过")
-                    return
-                except Exception as te:
-                    self.log(f"⚠️ 代理测试失败: {te}")
-            except Exception as e:
-                self.log(f"❌ 请求代理API异常: {e}")
-        self.log(f"🚫 重试{max_retries}次均失败，回退至本地IP")
+                    res = requests.get(proxy_api, timeout=10)
+                    if res.status_code != 200:
+                        raise ValueError(f'HTTP {res.status_code}')
+                    info = self._parse_proxy_response(res.text)
+                    if not info:
+                        raise ValueError('代理响应没有可用IP')
+                    owner = UserService._proxy_owners.get(info['ip'])
+                    if owner is not None and owner is not self:
+                        self.log(f"代理IP {info['ip']} 已分配其他账号，拒绝共用")
+                        continue
+                    auth = f"{quote(info['user'], safe='')}:{quote(info['pass'], safe='')}@" if info['user'] and info['pass'] else ''
+                    proxy_url = f"{proxy_type}://{auth}{info['ip']}:{info['port']}"
+                    proxies = {'http': proxy_url, 'https': proxy_url}
+                    probe = requests.get('https://loginxx.10010.com/mobileService/business/get/getCity', proxies=proxies, timeout=8)
+                    if probe.status_code >= 500 or probe.status_code == 407:
+                        raise ValueError(f'代理检测HTTP {probe.status_code}')
+                    minutes = safe_int(parse_qs(urlparse(proxy_api).query).get('minute', ['1'])[0], 1)
+                    ttl = max(1, minutes * 60 - 15)
+                    UserService._proxy_owners[info['ip']] = self
+                    self._proxy_cache = {'key': cache_key, 'proxies': proxies, 'expires': fetched_at + ttl}
+                    self.session.proxies.clear()
+                    self.session.proxies.update(proxies)
+                    self._proxy_expires = self._proxy_cache['expires']
+                    self.session._session.trust_env = False
+                    self.log(f"独立代理可用: {info['ip']}:{info['port']}，仅本账号复用；本账号已提取{self._proxy_fetch_count}/{budget}")
+                    return True
+                except Exception as e:
+                    self._proxy_last_failure = time.time()
+                    self.log(f"代理获取或检测失败: {type(e).__name__}，本账号进入30秒冷却，禁止直连")
+                    return False
+            self.log('独立代理提取达到本账号上限，禁止直连')
+            return False
 
     def failover_proxy(self):
-        proxy_api = os.environ.get("UNICOM_PROXY_API")
+        proxy_api = os.environ.get("UNICOM_PROXY_API", "").strip()
         if not proxy_api:
             return False
+        if not self._proxy_cache or self._proxy_expires <= time.time():
+            return self.configure_proxy()
         self.log("⚠️ [故障转移] 检测到网络不稳定，正在检查当前代理是否存活...")
         try:
-            requests.get("https://m.client.10010.com/mobileService/business/get/getCity", proxies=self.session.proxies, timeout=3)
+            response = requests.get("https://loginxx.10010.com/mobileService/business/get/getCity", proxies=self.session.proxies, timeout=8)
+            if response.status_code >= 500 or response.status_code == 407:
+                raise ValueError(f'HTTP {response.status_code}')
             self.log("✅ [故障转移] 经测试当前IP仍有效，继续复用，暂不提取新IP。")
             time.sleep(1)
             return True
         except Exception as e:
-            self.log(f"❌ [故障转移] 当前代理已失效 ({e})，准备更换新IP...")
-        time.sleep(2)
-        self.configure_proxy()
-        return True
+            self.log(f"❌ [故障转移] 当前代理检测失败 ({type(e).__name__})，准备更换新IP...")
+        with UserService._proxy_lock:
+            self._proxy_cache = None
+            self._proxy_expires = 0
+        return self.configure_proxy()
 
     def init_account(self, config_str):
         parts = config_str.split('#')
@@ -515,12 +570,7 @@ class UserService:
             self.notify_logs.append(str(msg))
 
     def request_direct(self, method, url, **kwargs):
-        session = requests.Session()
-        session.verify = False
-        try:
-            return session.request(method, url, **kwargs)
-        finally:
-            session.close()
+        return self.session.request(method, url, **kwargs)
 
     def rsa_encrypt(self, val):
         self.log(f"正在进行 RSA 加密...")
@@ -585,6 +635,8 @@ class UserService:
             if self.token_online and self.onLine():
                 self.save_token_to_cache()
                 return True
+            if self.login_token_invalid:
+                return False
             if not self.token_online:
                 if self.account_password:
                     self.log("账号密码登录已失效，未找到可用 Token，跳过")
@@ -693,31 +745,35 @@ class UserService:
             self.log(f"queryRemain 异常: {str(e)}")
 
     def onLine(self):
+        self.valid = False
+        self.login_token_invalid = False
         if not self.token_online:
              self.log("❌ 缺少 token_online，无法执行 onLine")
              return False
         try:
-            url = "https://m.client.10010.com/mobileService/onLine.htm"
+            url = ONLINE_URL
             data = {
                 'isFirstInstall': '1',
                 'netWay': 'Wifi',
-                'version': 'android@11.0000',
+                'version': ONLINE_VERSION,
                 'token_online': self.token_online,
                 'provinceChanel': 'general',
-                'deviceModel': 'ALN-AL10',
+                'deviceModel': 'iPhone',
                 'step': 'dingshi',
-                'androidId': '291a7deb1d716b5a',
                 'reqtime': int(time.time() * 1000)
             }
             if self.appId:
                 data['appId'] = self.appId
-            res = self.request('post', url, data=data)
+            res = self.request('post', url, data=data, headers={'User-Agent': ONLINE_UA})
             if not res: return False
-            result = res.json()
+            result = json.loads(res.content)
             code = result.get('code')
-            if code == '0' or code == 0:
+            if str(code) in ('0', '200'):
                 self.valid = True
-                desmobile = result.get('desmobile', '')
+                candidates = [result.get('desmobile', '')]
+                candidates.extend(item.get('num', '') for item in result.get('list', []) if isinstance(item, dict))
+                candidates.extend(c.value for c in res.cookies if c.name in ('u_account', 'c_mobile'))
+                desmobile = next((self.decode_online_phone(v) for v in candidates if self.decode_online_phone(v)), '')
                 if len(desmobile) == 11 and desmobile.isdigit():
                     self.account_mobile = desmobile
                     self.mobile = desmobile
@@ -729,13 +785,30 @@ class UserService:
                 self.ecs_token = result.get('ecs_token')
                 self.t3_token = result.get('t3_token', '')
                 self.private_token = result.get('private_token', '')
+                self.token_online = result.get('token_online') or self.token_online
+                self.token_refresh = result.get('token_refresh') or self.token_refresh
+                self.update_session_cookies()
                 return True
             else:
-                self.log(f"登录失败[{code}]: {result.get('msg')}")
+                self.login_error = response_summary(result)
+                self.login_token_invalid = any(word in self.login_error for word in ('凭证已失效', '重新登录', 'token已失效'))
+                self.log(f"登录失败[{code}]: {self.login_error}")
                 return False
         except Exception as e:
             self.log(f"onLine 异常: {str(e)}")
             return False
+
+    @staticmethod
+    def decode_online_phone(value):
+        value = str(value or '').strip()
+        if value.lower().startswith('enc_'):
+            try:
+                cipher = AES.new(bytes.fromhex('89a3e9f728b84385b76479d1e6918502'), AES.MODE_CBC,
+                                 bytes.fromhex('577a14314c6d4760b645694e1aa2580a'))
+                value = unpad(cipher.decrypt(bytes.fromhex(value[4:])), 16).decode('utf8')
+            except (ValueError, UnicodeError):
+                return ''
+        return value if len(value) == 11 and value.isdigit() else ''
 
     def gettaskip(self):
         orderId = self.random_string(32).upper()
@@ -1625,276 +1698,6 @@ class UserService:
                     self.log(f"权益超市: ❌ {name} [执行异常]: {e}")
             time.sleep(2)
 
-    def market_get_points_ticket(self, user_token):
-        try:
-            res = self.session.get(
-                "https://backward.bol.wo.cn/prod-api/auth/getTicket?channel=pointsPlatform",
-                headers={
-                    "Authorization": f"Bearer {user_token}",
-                    "User-Agent": COMMON_CONSTANTS["MARKET_UA"],
-                },
-                timeout=15,
-            ).json()
-            if res.get("code") == 200 and res.get("data"):
-                return res.get("data")
-            self.log(f"权益超市-会员中心: 获取 points ticket 失败: {res.get('msg') or res}")
-        except Exception as e:
-            self.log(f"权益超市-会员中心: 获取 points ticket 异常: {e}")
-        return None
-
-    def market_member_center_base_headers(self, points_ticket):
-        referer = (
-            f"https://m.jf.10010.com/ts-mobile/well/{MARKET_MEMBER_CENTER_PAGE_ID}"
-            f"?distributeId={MARKET_MEMBER_CENTER_DISTRIBUTE_ID}"
-            f"&partnersId={MARKET_MEMBER_CENTER_PARTNERS_ID}"
-            f"&clientType={MARKET_MEMBER_CENTER_CLIENT_TYPE}"
-            f"&ticket={points_ticket}"
-        )
-        return {
-            "origin": "https://m.jf.10010.com",
-            "clienttype": MARKET_MEMBER_CENTER_CLIENT_TYPE,
-            "ticket": points_ticket,
-            "partnersid": MARKET_MEMBER_CENTER_PARTNERS_ID,
-            "content-type": "application/json;charset=UTF-8",
-            "pageid": MARKET_MEMBER_CENTER_PAGE_ID,
-            "Accept": "application/json, text/plain, */*",
-            "Referer": referer,
-            "User-Agent": COMMON_CONSTANTS["MARKET_H5_UA"],
-            "X-Requested-With": "com.sinovatech.unicom.ui",
-        }
-
-    def market_get_secret_key_jf(self, points_ticket):
-        if (
-            getattr(self, "market_jf_secretKey", None)
-            and getattr(self, "market_jf_ticket", None) == points_ticket
-        ):
-            return self.market_jf_secretKey
-        try:
-            res = self.session.get(
-                "https://m.jf.10010.com/jf-external-application/jftask/getSecretKey",
-                headers=self.market_member_center_base_headers(points_ticket),
-                timeout=10,
-            ).json()
-            secret = res.get("data", {}).get("secretKey")
-            if res.get("code") == "0000" and secret:
-                self.market_jf_ticket = points_ticket
-                self.market_jf_secretKey = secret.encode("utf-8")
-                return self.market_jf_secretKey
-            self.log(f"权益超市-会员中心: getSecretKey 失败: {res}")
-        except Exception as e:
-            self.log(f"权益超市-会员中心: getSecretKey 异常: {e}")
-        return None
-
-    def market_build_signature_headers_jf(self, points_ticket):
-        secret_key = self.market_get_secret_key_jf(points_ticket)
-        if not secret_key:
-            return {}
-        request_ts = str(round(time.time() * 1000))
-        nonce = ''.join(random.choices('0123456789abcdefghijklmnopqrstuvwxyz', k=8))
-        signature = hmac.new(
-            secret_key,
-            f"{nonce}{request_ts}".encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        return {
-            "x-request-timestamp": request_ts,
-            "x-request-nonce": nonce,
-            "x-request-signature": signature,
-        }
-
-    def market_member_center_headers(self, points_ticket, with_sign=False):
-        headers = self.market_member_center_base_headers(points_ticket)
-        if with_sign:
-            headers.update(self.market_build_signature_headers_jf(points_ticket))
-        return headers
-
-    def market_prepare_member_center_context(self, points_ticket):
-        signed_headers = self.market_member_center_headers(points_ticket, with_sign=True)
-        try:
-            self.session.post(
-                "https://m.jf.10010.com/jf-external-application/page/query",
-                json={
-                    "activityId": MARKET_MEMBER_CENTER_PAGE_ID,
-                    "distributeId": MARKET_MEMBER_CENTER_DISTRIBUTE_ID,
-                    "partnersId": MARKET_MEMBER_CENTER_PARTNERS_ID,
-                },
-                headers=signed_headers,
-                timeout=10,
-            )
-        except Exception as e:
-            self.log(f"权益超市-会员中心: page/query 预热异常: {e}")
-        try:
-            self.session.post(
-                "https://m.jf.10010.com/jf-external-application/jftask/userInfo",
-                json={},
-                headers=self.market_member_center_headers(points_ticket, with_sign=True),
-                timeout=10,
-            )
-        except Exception as e:
-            self.log(f"权益超市-会员中心: userInfo 预热异常: {e}")
-
-    def market_member_center_finish_code(self, task):
-        return safe_int(task.get("finish", task.get("status", 0)), 0)
-
-    def market_member_center_finish_text(self, task):
-        finish_text = str(task.get("finishText", "")).strip()
-        if finish_text:
-            return finish_text
-        return {
-            0: "未完成",
-            99: "待领取",
-            100: "已领取",
-        }.get(self.market_member_center_finish_code(task), "未知状态")
-
-    def market_query_member_center_task(self, points_ticket):
-        try:
-            res = self.session.post(
-                "https://m.jf.10010.com/jf-external-application/jftask/taskDetail",
-                json={},
-                headers=self.market_member_center_headers(points_ticket, with_sign=True),
-                timeout=10,
-            ).json()
-            if res.get("code") != "0000":
-                self.log(f"权益超市-会员中心: 查询任务失败: {res}")
-                return None
-            task_list = res.get("data", {}).get("taskDetail", {}).get("taskList", [])
-            return next(
-                (task for task in task_list if str(task.get("taskCode")) == MARKET_MEMBER_CENTER_TASK_CODE),
-                None,
-            )
-        except Exception as e:
-            self.log(f"权益超市-会员中心: 查询任务异常: {e}")
-            return None
-
-    def market_wait_member_center_task_state(self, points_ticket, expected_codes, attempts=4, delay=2):
-        task = None
-        for idx in range(1, attempts + 1):
-            task = self.market_query_member_center_task(points_ticket)
-            if task:
-                finish_code = self.market_member_center_finish_code(task)
-                finish_text = self.market_member_center_finish_text(task)
-                text_matches = (
-                    (finish_text == "待领取" and 99 in expected_codes)
-                    or (finish_text == "已领取" and 100 in expected_codes)
-                )
-                if finish_code in expected_codes or text_matches:
-                    return task
-                self.log(
-                    f"权益超市-会员中心: 第{idx}次回查状态 {finish_text}/{finish_code}，"
-                    f"本月进度 {safe_int(task.get('finishCount'), 0)}/{safe_int(task.get('needCount'), 0)}"
-                )
-            if idx < attempts:
-                time.sleep(delay)
-                self.market_prepare_member_center_context(points_ticket)
-        return task
-
-    def market_mark_member_center_browse_done(self, user_token, task_fix_id):
-        try:
-            headers = {
-                "Authorization": f"Bearer {user_token}",
-                "Origin": "https://contact.bol.wo.cn",
-                "Referer": "https://contact.bol.wo.cn/",
-                "Content-Type": "application/json",
-                "Accept": "*/*",
-                "User-Agent": COMMON_CONSTANTS["MARKET_H5_UA"],
-                "X-Requested-With": "com.sinovatech.unicom.ui",
-            }
-            detail = self.session.get(
-                f"https://backward.bol.wo.cn/prod-api/promotion/activityTask/getActivityTaskDetailByFixId?taskFixId={task_fix_id}",
-                headers=headers,
-                timeout=10,
-            ).json()
-            if detail.get("code") != 200:
-                self.log(f"权益超市-会员中心: 获取任务详情失败: {detail.get('msg') or detail}")
-                return False
-            task_data = detail.get("data") or {}
-            check_key = task_data.get("param1")
-            wait_seconds = max(safe_int(task_data.get("content"), 17), 15)
-            if not check_key:
-                self.log("权益超市-会员中心: 未拿到 checkKey，跳过浏览任务")
-                return False
-            self.log(f"权益超市-会员中心: 模拟浏览会员中心 {wait_seconds} 秒")
-            time.sleep(wait_seconds)
-            check = self.session.post(
-                f"https://backward.bol.wo.cn/prod-api/promotion/activityTaskShare/checkView?checkKey={check_key}",
-                json={},
-                headers=headers,
-                timeout=10,
-            ).json()
-            if check.get("code") == 200 and check.get("data") is True:
-                self.log("权益超市-会员中心: 浏览完成，任务已进入待领取")
-                return True
-            self.log(f"权益超市-会员中心: checkView 失败: {check.get('msg') or check}")
-        except Exception as e:
-            self.log(f"权益超市-会员中心: 浏览任务异常: {e}")
-        return False
-
-    def market_receive_member_center_points(self, points_ticket):
-        try:
-            res = self.session.post(
-                "https://m.jf.10010.com/jf-external-application/jfmarkettask/receive",
-                json={"taskCode": MARKET_MEMBER_CENTER_TASK_CODE},
-                headers=self.market_member_center_headers(points_ticket, with_sign=True),
-                timeout=10,
-            ).json()
-            if res.get("code") == "0000":
-                score = res.get("data", {}).get("score", "未知积分")
-                title = res.get("data", {}).get("title", "领取成功")
-                self.log(f"权益超市-会员中心: ✅ {title}，获得 {score}", notify=True)
-                return True
-            self.log(f"权益超市-会员中心: 领取失败: {res.get('msg') or res}")
-        except Exception as e:
-            self.log(f"权益超市-会员中心: 领取异常: {e}")
-        return False
-
-    def market_member_center_task(self, user_token):
-        self.log("权益超市-会员中心: 开始检查浏览任务")
-        points_ticket = self.market_get_points_ticket(user_token)
-        if not points_ticket:
-            return
-        self.market_prepare_member_center_context(points_ticket)
-        task = self.market_query_member_center_task(points_ticket)
-        if not task:
-            self.log("权益超市-会员中心: 未找到目标任务")
-            return
-        finish_code = self.market_member_center_finish_code(task)
-        finish_text = self.market_member_center_finish_text(task)
-        finish_count = safe_int(task.get("finishCount"), 0)
-        need_count = safe_int(task.get("needCount"), 0)
-        self.log(
-            f"权益超市-会员中心: 当前状态 {finish_text}/{finish_code}，"
-            f"本月进度 {finish_count}/{need_count}"
-        )
-        if finish_count >= need_count:
-            self.log("权益超市-会员中心: 本月次数已达上限")
-            return
-        if finish_code == 100 or finish_text == "已领取":
-            self.log("权益超市-会员中心: 今日已领取，跳过")
-            return
-        if finish_code == 0 or finish_text == "未完成":
-            jump_url = str(task.get("jumpUrl", "")).strip()
-            match = re.search(r"taskFixId=(\d+)", jump_url)
-            task_fix_id = match.group(1) if match else "90"
-            if not self.market_mark_member_center_browse_done(user_token, task_fix_id):
-                return
-            self.market_prepare_member_center_context(points_ticket)
-            task = self.market_wait_member_center_task_state(points_ticket, {99, 100}, attempts=4, delay=2)
-            if not task:
-                return
-            finish_code = self.market_member_center_finish_code(task)
-            finish_text = self.market_member_center_finish_text(task)
-            self.log(
-                f"权益超市-会员中心: 浏览后状态 {finish_text}/{finish_code}，"
-                f"本月进度 {safe_int(task.get('finishCount'), 0)}/{safe_int(task.get('needCount'), 0)}"
-            )
-        if finish_code == 99 or finish_text == "待领取":
-            self.market_receive_member_center_points(points_ticket)
-        elif finish_code != 100:
-            self.log("权益超市-会员中心: 状态未及时刷新，尝试直接领奖兜底")
-            if self.market_receive_member_center_points(points_ticket):
-                return
-            self.log("权益超市-会员中心: 直接领奖兜底失败，跳过")
-
     def market_task(self, is_query_only=False):
         self.log("==== 权益超市 ====")
         ticket = self.market_get_ticket()
@@ -1904,11 +1707,15 @@ class UserService:
         if not user_token:
             return
         if is_query_only:
+            self.market_watering_task(user_token, query_only=True)
+            self.market_points_task(user_token, query_only=True)
             self.query_market_raffle_records(user_token)
             self.query_phone_recharge_records(user_token)
             return
         mc = globalConfig.get("market_config", {})
         if mc.get("run_task", True):
+            self.market_watering_task(user_token)
+            self.market_points_task(user_token)
             if hasattr(self, 'ecs_token'):
                 share_list = self.market_get_all_tasks(self.ecs_token, user_token)
                 if share_list:
@@ -1917,11 +1724,6 @@ class UserService:
                  self.log("权益超市: 缺 ecs_token, 跳过通用任务列表")
         else:
             self.log("权益超市-做任务: ⏭️ 已被总开关关闭，跳过")
-        if mc.get("run_member_center", True):
-            time.sleep(2)
-            self.market_member_center_task(user_token)
-        else:
-            self.log("权益超市-会员中心: ⏭️ 已被子开关关闭，跳过")
         if mc.get("run_draw", True):
             if self.market_get_raffle(user_token):
                 self.market_get_raffle_count(user_token)
@@ -1934,6 +1736,277 @@ class UserService:
             self.log("权益超市-领奖: ⏭️ 未开启自动领奖")
         self.query_market_raffle_records(user_token)
         self.query_phone_recharge_records(user_token)
+
+    def market_watering_task(self, user_token, query_only=False):
+        base = 'https://backward.bol.wo.cn/prod-api/'
+        headers = self.get_market_headers(user_token)
+        headers.update(Origin='https://contact.bol.wo.cn', Referer='https://contact.bol.wo.cn/')
+        try:
+            status = self.session.get(base+'promotion/activityTask/getMultiCycleProcess',
+                                      params={'activityId': 13}, headers=headers, timeout=10).json()
+            if status.get('code') != 200:
+                self.log('权益超市浇花: ' + response_summary(status))
+                return
+            data = status.get('data') or {}
+            done, total = safe_int(data.get('triggeredTime'), 0), safe_int(data.get('triggerTime'), 0)
+            self.log(f'权益超市浇花: {done}/{total}')
+            if query_only or total <= 0 or done >= total or str(data.get('createDate', '')).split(' ')[0] == datetime.now().strftime('%Y-%m-%d'):
+                return
+            login_id = str(self.parse_jwt_payload(user_token).get('loginId', ''))
+            if not login_id:
+                return
+            for attempt in range(5):
+                stamp = str(int(time.time()*1000))
+                check_key = 'Y1mN8fNYktY0'
+                message = f'td:433:tp{check_key}td:334:et{login_id}td:334:et{stamp}td:334:et'
+                headers['X-Signature'] = base64.b64encode(hmac.new(login_id.encode(), message.encode(), hashlib.sha256).digest()).decode()
+                result = self.session.post(base+'promotion/activityTaskShare/checkWatering',
+                                           params={'xbsosjl': check_key, 'timeVerRan': stamp, 'diceid': login_id},
+                                           data='{}', headers=headers, timeout=10).json()
+                if result.get('code') == 200:
+                    self.log('权益超市: 浇花成功')
+                    return
+                self.log('权益超市浇花: ' + response_summary(result))
+                if attempt < 4:
+                    time.sleep(3)
+        except Exception as e:
+            self.log(f'权益超市浇花异常: {type(e).__name__}')
+
+    def market_points_task(self, user_token, query_only=False):
+        base = 'https://backward.bol.wo.cn/prod-api/'
+        jf = 'https://m.jf.10010.com/jf-external-application/'
+        headers = self.get_market_headers(user_token)
+        try:
+            response = self.session.get(base+'auth/getTicket', params={'channel': 'pointsPlatform'}, headers=headers, timeout=10).json()
+            ticket = response.get('data') if response.get('code') == 200 else None
+            if not ticket:
+                self.log('权益超市积分: 获取ticket失败 ' + response_summary(response))
+                return
+            jf_headers = {'User-Agent': COMMON_CONSTANTS['MARKET_UA'], 'Accept': 'application/json, text/plain, */*',
+                          'pageid': 's782351687947921408', 'content-type': 'application/json;charset=UTF-8',
+                          'partnersid': '1703', 'ticket': ticket, 'clienttype': 'marketUnicom', 'origin': 'https://m.jf.10010.com'}
+            response = self.session.post(jf+'jftask/taskDetail', json={}, headers=jf_headers, timeout=10).json()
+            if response.get('code') != '0000':
+                self.log('权益超市积分: ' + response_summary(response))
+                return
+            tasks = ((response.get('data') or {}).get('taskDetail') or {}).get('taskList') or []
+            self.log(f'权益超市积分: 获取到 {len(tasks)} 个任务')
+            if not tasks:
+                return
+            if query_only:
+                for task in tasks:
+                    self.log(f"权益超市积分: {task.get('taskName')} finish={task.get('finish')}")
+                return
+            key_response = self.session.get(jf+'jftask/getSecretKey', headers=jf_headers, timeout=10).json()
+            secret = (key_response.get('data') or {}).get('secretKey') if key_response.get('code') == '0000' else None
+            if not secret:
+                self.log('权益超市积分: 缺少签名密钥')
+                return
+            seen = set()
+            for task in tasks:
+                name = task.get('taskName', '')
+                match = re.search(r'taskFixId=(\d+)', task.get('jumpUrl', ''))
+                if task.get('finish') == 1 or '权益超市' in name or any(k in name for k in ('购买', '秒杀')):
+                    continue
+                if not match or not task.get('taskCode') or match[1] in seen:
+                    continue
+                seen.add(match[1])
+                detail = self.session.get(base+'promotion/activityTask/getActivityTaskDetailByFixId',
+                                          params={'taskFixId': match[1]}, headers=headers, timeout=10).json()
+                check_key = (detail.get('data') or {}).get('param1') if detail.get('code') == 200 else None
+                if not check_key:
+                    continue
+                time.sleep(2)
+                action = 'checkView' if any(k in name for k in ('浏览', '查看')) and '分享' not in name else 'checkShare'
+                finished = self.session.post(base+'promotion/activityTaskShare/'+action,
+                                            params={'checkKey': check_key}, json={}, headers=headers, timeout=10).json()
+                if finished.get('code') != 200 or finished.get('data') is not True:
+                    self.log(f'权益超市积分: {name} 操作失败，跳过领奖')
+                    continue
+                time.sleep(2)
+                stamp = str(int(time.time()*1000))
+                nonce = ''.join(random.choices('0123456789abcdefghijklmnopqrstuvwxyz', k=8))
+                signed = dict(jf_headers)
+                signed.update({'x-request-timestamp': stamp, 'x-request-nonce': nonce,
+                               'x-request-signature': hmac.new(secret.encode(), (nonce+stamp).encode(), hashlib.sha256).hexdigest()})
+                received = self.session.post(jf+'jfmarkettask/receive', json={'taskCode': task['taskCode']},
+                                            headers=signed, timeout=10).json()
+                if received.get('code') == '0000':
+                    self.log(f"权益超市积分: {name} +{(received.get('data') or {}).get('score', 0)}", notify=True)
+                else:
+                    self.log(f'权益超市积分: {name} {response_summary(received)}')
+                time.sleep(3)
+        except Exception as e:
+            self.log(f'权益超市积分异常: {type(e).__name__}')
+
+    def jfmall_headers(self):
+        return {'User-Agent': COMMON_CONSTANTS['MARKET_H5_UA'],
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Accept': 'application/json, text/plain, */*',
+                'Origin': 'https://img.client.10010.com', 'Referer': 'https://img.client.10010.com/'}
+
+    @staticmethod
+    def jfmall_data(response):
+        if not isinstance(response, dict) or str(response.get('code')) not in ('0', '0000'):
+            return None
+        return response.get('data') if response.get('data') is not None else response.get('resdata')
+
+    def jfmall_call(self, action, version, activity, extra=None):
+        payload = dict(activity)
+        payload.update(extra or {})
+        response = self.request('post', f'https://activity.10010.com/welfare-mall-front/ninePalaceGrid/{action}/{version}',
+                                data={'params': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))},
+                                headers=self.jfmall_headers(), timeout=20,
+                                allow_replay=action not in ('luckyDraw', 'doTaskInfo'))
+        if response is None:
+            return {}
+        try:
+            return response.json()
+        except ValueError:
+            self.log(f'积分商城: {action} 非JSON响应 HTTP {response.status_code}')
+            return {}
+
+    def jfmall_points(self):
+        response = self.request('post', 'https://activity.10010.com/welfare-mall-front/mobile/show/bj2205/v2/1',
+                                data={'position': '123', 'isTermShow': '1'}, headers=self.jfmall_headers(), timeout=20)
+        if response is None:
+            return None
+        data = self.jfmall_data(response.json())
+        if isinstance(data, dict):
+            for item in data.get('data') or []:
+                if item.get('name') == '总可用积分':
+                    return safe_int(item.get('number'), -1)
+        return None
+
+    def jfmall_claim(self, activity, query_only=False):
+        response = self.jfmall_call('queryTaskInfo', 'v2', activity)
+        data = self.jfmall_data(response)
+        if not isinstance(data, dict):
+            self.log('积分商城领取: 查询失败 ' + response_summary(response))
+            return
+        if str(data.get('acState')) != '2':
+            self.log(f"积分商城领取: 活动状态 {data.get('acState')}，跳过")
+            return
+        acted = False
+        for task in data.get('tasks') or []:
+            name = task.get('taskName') or '积分领取'
+            state = str(task.get('isClaimed'))
+            stock = str(task.get('isStock')).lower() in ('true', '1')
+            if state == '3' or not stock or not task.get('taskId'):
+                self.log(f'积分商城: {name} 已领取或无库存')
+                continue
+            if query_only:
+                self.log(f'积分商城: {name} 可领取')
+                continue
+            result = self.jfmall_call('doTaskInfo', 'v1', activity, {'taskId': task['taskId']})
+            if str(result.get('code')) in ('0', '0000'):
+                acted = True
+                self.log(f'积分商城: {name} 领取成功', notify=True)
+            else:
+                self.log(f'积分商城: {name} 领取失败 ' + response_summary(result))
+                if not result or str(result.get('code')) in ('1120', '1129'):
+                    break
+        if acted:
+            time.sleep(1)
+            fresh = self.jfmall_data(self.jfmall_call('queryTaskInfo', 'v2', activity)) or {}
+            for task in fresh.get('tasks') or []:
+                self.log(f"积分商城回查: {task.get('taskName')} isClaimed={task.get('isClaimed')}")
+
+    def jfmall_draw(self, activity, paid=False, query_only=False):
+        label = '积分抽奖' if paid else '九宫格'
+        response = self.jfmall_call('findActivity', 'v1', activity)
+        info = self.jfmall_data(response)
+        if not isinstance(info, dict):
+            self.log(f'积分商城{label}: 活动查询失败 ' + response_summary(response))
+            return
+        if str(info.get('acState')) != '2' or str(info.get('isTarget')).lower() != 'true':
+            self.log(f"积分商城{label}: 状态 {info.get('acState')}，目标资格 {info.get('isTarget')}，跳过")
+            return
+        consumes = str(info.get('luckType')) == '1'
+        if consumes != paid:
+            self.log(f'积分商城{label}: 活动消耗类型已变化，跳过')
+            return
+        count_data = self.jfmall_data(self.jfmall_call('findLotteryCount', 'v1', activity))
+        if not isinstance(count_data, dict):
+            self.log(f'积分商城{label}: 次数查询失败')
+            return
+        count = max(0, safe_int(count_data.get('drawCount')))
+        limit = max(0, safe_int(os.getenv('jfPointMax', '3'), 3)) if paid else 3
+        todo = min(count, limit)
+        cost = safe_int(info.get('consumptionIntegral'), 10) if paid else 0
+        if paid:
+            points = self.jfmall_points()
+            if points is None or points < 0 or cost <= 0:
+                self.log('积分商城: 积分余额或消耗查询失败，跳过积分抽奖')
+                return
+            reserve = max(0, safe_int(os.getenv('jfPointKeep', '0')))
+            todo = min(todo, max(0, (points - reserve) // cost))
+            self.log(f'积分商城: 可用积分 {points}，单次消耗 {cost}，本轮最多 {todo} 次')
+        else:
+            self.log(f'积分商城九宫格: 剩余 {count} 次，本轮最多 {todo} 次')
+        if query_only:
+            return
+        imei = self.session.cookies.get_dict().get('devicedId') or self.session.cookies.get_dict().get('d_deviceCode') or self.unicomTokenId
+        for index in range(todo):
+            seq = uuid.uuid4().hex
+            params = {'reqSeq': seq, 'imei': imei}
+            result = self.jfmall_call('luckyDraw', 'v1', activity, params)
+            code = str(result.get('code', ''))
+            if code in ('0', '0000'):
+                prize = ''
+                poll_ok = True
+                for poll in range(4):
+                    polled = self.jfmall_call('findWinInfo', 'v1', activity, params)
+                    if str(polled.get('code')) == '1123':
+                        break
+                    winner = self.jfmall_data(polled)
+                    if not isinstance(winner, dict):
+                        poll_ok = False
+                        self.log(f"积分商城{label}: 结果查询未确认 [{polled.get('code', '')}] "
+                                 + response_summary(polled) + f'，reqSeq={seq}')
+                        break
+                    if str(winner.get('isWin')).lower() in ('true', '1'):
+                        prize = winner.get('prizeName') or '未知奖品'
+                        break
+                    if str(winner.get('isWin')).lower() not in ('false', '0'):
+                        poll_ok = False
+                        self.log(f'积分商城{label}: 结果缺少中奖状态，reqSeq={seq}')
+                        break
+                    if poll < 3:
+                        time.sleep(1)
+                self.log(f'积分商城{label}: 第{index + 1}次 ' + (prize or ('未中奖' if poll_ok else '结果待确认')), notify=bool(prize))
+                if not poll_ok:
+                    break
+            elif code == '1123':
+                self.log(f'积分商城{label}: 未中奖')
+            else:
+                self.log(f'积分商城{label}: 停止 [{code}] ' + response_summary(result) + f'，reqSeq={seq}')
+                break
+            if index + 1 < todo:
+                fresh = self.jfmall_data(self.jfmall_call('findLotteryCount', 'v1', activity))
+                if not isinstance(fresh, dict) or safe_int(fresh.get('drawCount')) <= 0:
+                    break
+                time.sleep(random.uniform(10, 15) if paid else random.uniform(5, 9))
+
+    def jfmall_task(self, is_query_only=False):
+        self.log('==== 联通积分商城 ====')
+        config = globalConfig.get('jfmall_config', {})
+        activities = [
+            ('run_claim', 'jfClaimAcId', 'AC20261026163502', 'jfClaimFrom', 'ZXGS97000020397'),
+            ('run_draw', 'nineGridAcId', 'AC20260920094443', 'nineGridFrom', 'ZXGS97000020362'),
+            ('run_points', 'jfPointAcId', 'AC20261111142835', 'jfPointFrom', 'ZXGS97000020414'),
+        ]
+        for switch, id_env, activity_id, from_env, source in activities:
+            if not config.get(switch, True):
+                continue
+            activity = {'acId': os.getenv(id_env, activity_id), 'from': os.getenv(from_env, source)}
+            try:
+                if switch == 'run_claim':
+                    self.jfmall_claim(activity, query_only=is_query_only)
+                else:
+                    self.jfmall_draw(activity, paid=switch == 'run_points', query_only=is_query_only)
+            except Exception as e:
+                self.log(f'积分商城异常: {type(e).__name__}')
 
     def init_cloud_urls(self):
         if not hasattr(self, 'cloudDiskUrls'):
@@ -2251,6 +2324,8 @@ class UserService:
 
     def ltyp_task(self, is_query_only=False):
         self.log("==== 联通云盘任务 ====")
+        self.growth_task(is_query_only=is_query_only)
+        self.movie_task(is_query_only=is_query_only)
         self.init_cloud_urls()
         class CloudDiskState: pass
         self.cloudDisk = CloudDiskState()
@@ -2263,9 +2338,672 @@ class UserService:
         token = self.get_ltypDispatcher_cloud(ticket)
         if not token:
             return
+        if is_query_only:
+            self.log("云盘任务: [查询模式] 登录成功，跳过活动和文件清理")
+            return
         if HOMETOWN_ENABLE:
             self.hometown_task(token)
+        self.island_task(token)
         self.clean_duplicate_files_cloud()
+
+    def growth_headers(self):
+        token = getattr(self, 'growth_token', '')
+        stamp = str(int(time.time() * 1000))
+        headers = {
+            'User-Agent': COMMON_CONSTANTS['MARKET_H5_UA'],
+            'Accept': 'application/json, text/plain, */*', 'Content-Type': 'application/json',
+            'clientId': '1001000035', 'X-YP-Client-Id': '1001000035',
+            'Access-Token': token, 'X-YP-Access-Token': token, 'token': token,
+            'X-SH-Access-Token': '', 'source-type': 'woapi', 'X-YP-GRAY-FLAG': 'undefined',
+            'requestTime': stamp, 'X-Timestamp': stamp,
+            'Origin': 'https://panservice.mail.wo.cn',
+            'Referer': 'https://panservice.mail.wo.cn/h5/activitymobile/aligrowth/receive?activityId=NDI%3D&touchpoint=300300010032',
+        }
+        if getattr(self, 'growth_session_id', ''):
+            headers['X-Session-Id'] = self.growth_session_id
+        return headers
+
+    def growth_request(self, path, payload=None, method='post', sign_key=None):
+        body = dict(payload or {})
+        if sign_key:
+            stamp = self.growth_request('/activity/getTimestamp', {'key': sign_key})
+            stamp = stamp.get('result') or {}
+            if not stamp.get('nonce') or stamp.get('timestamp') is None:
+                self.log('个人成长季: 获取签名时间戳失败')
+                return {}
+            body.update(nonce=stamp['nonce'], timestamp=stamp['timestamp'])
+            body['sign'] = self.hometown_sign_payload(body, self.growth_session_key)
+        response = self.session.request(method, 'https://panservice.mail.wo.cn' + path,
+                                        headers=self.growth_headers(), timeout=30,
+                                        allow_replay=path != '/activity/lottery',
+                                        **({'params': body} if method == 'get' else {'json': body}))
+        return response.json() if response is not None else {}
+
+    def growth_login(self):
+        entry = self.openPlatLineNew('https://contact.bol.wo.cn/market')
+        if not entry or not entry.get('ticket'):
+            return False
+        stamp, seq = int(time.time() * 1000), random.randint(100000, 189999)
+        payload = {
+            'header': {'key': 'HandheldHallAutoLogin', 'resTime': stamp, 'reqSeq': seq,
+                       'channel': '100002', 'version': '',
+                       'sign': hashlib.md5(f'HandheldHallAutoLogin{stamp}{seq}100002'.encode()).hexdigest()},
+            'body': {'clientId': '1001000035', 'ticket': entry['ticket']},
+        }
+        result = self.session.post('https://panservice.mail.wo.cn/wohome/dispatcher', json=payload,
+                                   headers={'User-Agent': COMMON_CONSTANTS['MARKET_H5_UA'],
+                                            'client-id': '1001001000', 'x-yp-client-id': '1001001000',
+                                            'Origin': 'https://panservice.mail.wo.cn'}, timeout=30).json()
+        self.growth_token = ((result.get('RSP') or {}).get('DATA') or {}).get('token', '')
+        if not self.growth_token:
+            self.log('个人成长季: 云盘登录失败 ' + response_summary(result))
+            return False
+        self.growth_session_id = ''
+        public = self.growth_request('/api-user/v2/key/public', method='get')
+        if not public.get('result'):
+            self.log('个人成长季: 公钥获取失败 ' + response_summary(public))
+            return False
+        rsa_key = RSA.import_key(base64.b64decode(public['result']))
+        aes_key = os.urandom(32)
+        encrypted = PKCS1_OAEP.new(rsa_key, hashAlgo=SHA256).encrypt(aes_key)
+        exchange = self.growth_request('/api-user/v2/key/exchange',
+                                       {'encryptedKey': base64.b64encode(encrypted).decode()})
+        if str((exchange.get('meta') or {}).get('code')) != '200':
+            self.log('个人成长季: 会话交换失败 ' + response_summary(exchange))
+            return False
+        result = exchange.get('result') or {}
+        blob = base64.b64decode(result.get('key') or '')
+        if len(blob) < 28 or not result.get('sessionId'):
+            self.log('个人成长季: 会话密钥响应不完整')
+            return False
+        raw = AES.new(aes_key, AES.MODE_GCM, nonce=blob[:12]).decrypt_and_verify(blob[12:-16], blob[-16:])
+        self.growth_session_id = result['sessionId']
+        self.growth_session_key = base64.b64encode(raw).decode()
+        return True
+
+    def growth_ai_task(self, name, model_id, tag, count, done_before=0):
+        payload = {'input': '帮我整理学习笔记', 'platform': 2, 'modelId': model_id, 'tag': tag,
+                   'conversationId': '', 'knowledgeId': '', 'referFileInfo': [], 'questionType': ''}
+        if model_id == 2:
+            payload['input'] = '帮我总结一下知识库里的内容'
+            page = 'knowledgeChat?activityId=NDI%3D&touchpoint=300300010032&fromActivity=true'
+        elif tag:
+            payload['input'] = '总结这篇文章的内容' if tag == 4 else '按照简洁风格润色下这篇文档'
+            page = f'intelligentAgent/AgentChat?type={tag}&activityId=NDI%3D&touchpoint=300300010032&fromActivity=true'
+        else:
+            page = 'workFlow?needBackBtn=true'
+        headers = self.growth_headers()
+        headers.update({'Accept': 'text/event-stream', 'X-YP-App-Version': '6.0.0',
+                        'Referer': f'https://panservice.mail.wo.cn/h5/wocloud_ai_1/{page}&token={self.growth_token}'})
+        for index in range(count):
+            response = self.session.post('https://panservice.mail.wo.cn/wohome/ai/assistant/query',
+                                         json=payload, headers=headers, stream=True, timeout=(10, 40))
+            if response is None:
+                self.log(f'个人成长季: {name} 无响应，停止此项')
+                break
+            try:
+                if response.status_code != 200:
+                    self.log(f'个人成长季: {name} HTTP {response.status_code}，停止此项')
+                    break
+                error = ''
+                error_code = ''
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    text = line.decode('utf-8', errors='replace').removeprefix('data:').strip()
+                    if text == '[DONE]':
+                        break
+                    try:
+                        item = json.loads(text)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict):
+                        meta = item.get('meta') or {}
+                        code = str(meta.get('code', item.get('code', '')))
+                        if code and code not in ('0', '0000', '200', '000000'):
+                            error_code = code
+                            error = str(meta.get('message') or item.get('message') or code)
+                            break
+                self.log(f'个人成长季: {name} {index + 1}/{count} ' + (f'返回 {error}' if error else '已提交，稍后回查进度'))
+            finally:
+                response.close()
+            if error:
+                if model_id != 2 or error_code != '0101005':
+                    break
+                progress = self.growth_request('/activity/aliai/growth/task/progress', {'activityId': 'NDI='})
+                tasks = (progress.get('result') or {}).get('tasks') or []
+                if str((progress.get('meta') or {}).get('code')) != '200' or len(tasks) <= 3:
+                    self.log('个人成长季: 知识库进度回查失败，停止此项')
+                    break
+                done, limit = safe_int(tasks[3].get('doneCount')), safe_int(tasks[3].get('dailyLimit'))
+                self.log(f'个人成长季: 知识库未生成回答，活动进度 {done}/{limit}')
+                if done <= done_before or done >= limit:
+                    break
+                done_before = done
+            if index + 1 < count:
+                time.sleep(2)
+
+    def growth_task(self, is_query_only=False):
+        self.log('==== 云盘个人成长季 ====')
+        activity_id = 'NDI='
+        activity_code = 'ACT2026110214163743097c3ee33f4a1698197985eca90ad6'
+        try:
+            if not self.growth_login():
+                return
+            status = self.growth_request('/activity/activity-status', {'activityId': activity_id}, method='get')
+            if str((status.get('meta') or {}).get('code')) != '200':
+                self.log('个人成长季: 活动状态查询失败 ' + response_summary(status))
+                return
+            if (status.get('result') or {}).get('activityStatus') == 2:
+                self.log('个人成长季: 活动已结束')
+                return
+            if not is_query_only:
+                opened = self.growth_request('/activity/checkActivityStatus', {'activityId': activity_id}, method='get')
+                if (opened.get('result') or {}).get('state') != 1:
+                    activated = self.growth_request('/activity/task/activate',
+                                                    {'activityId': activity_id, 'activityCode': activity_code})
+                    if str((activated.get('meta') or {}).get('code')) != '200':
+                        self.log('个人成长季: 开启失败 ' + response_summary(activated))
+                        return
+                inviter = os.getenv('aligrowthInviter', '').strip()
+                if inviter:
+                    inviter = parse_qs(urlparse(inviter).query).get('userId', [inviter])[0]
+                    self.growth_request('/activity/invite/bind',
+                                        {'activityId': activity_id, 'activityCode': activity_code, 'inviterUserId': inviter},
+                                        sign_key='activity:isLand:invite')
+            progress = self.growth_request('/activity/aliai/growth/task/progress', {'activityId': activity_id})
+            tasks = (progress.get('result') or {}).get('tasks') or []
+            if str((progress.get('meta') or {}).get('code')) != '200' or not tasks:
+                self.log('个人成长季: 任务进度获取失败，停止任务 ' + response_summary(progress))
+                return
+            operations = [('AI对话', 0, 0), ('文档总结', 0, 4), ('文档润色', 0, 5), ('知识库提问', 2, 0)]
+            for index, (name, model_id, tag) in enumerate(operations):
+                if index >= len(tasks):
+                    break
+                task = tasks[index]
+                done, limit = safe_int(task.get('doneCount')), safe_int(task.get('dailyLimit'))
+                self.log(f'个人成长季: {name} {done}/{limit}')
+                if not is_query_only and limit > done:
+                    self.growth_ai_task(name, model_id, tag, min(limit - done, 5), done_before=done)
+            if not is_query_only:
+                fresh = self.growth_request('/activity/aliai/growth/task/progress', {'activityId': activity_id})
+                for index, task in enumerate((fresh.get('result') or {}).get('tasks') or []):
+                    if index < len(operations):
+                        self.log(f"个人成长季回查: {operations[index][0]} {task.get('doneCount', 0)}/{task.get('dailyLimit', 0)}")
+            counts = self.growth_request('/activity/lottery/lottery-times', {'activityId': activity_id}, method='get')
+            count = max(0, safe_int(counts.get('result')))
+            self.log(f'个人成长季: 剩余抽奖次数 {count}')
+            if is_query_only:
+                return
+            for _ in range(count):
+                draw = self.growth_request('/activity/lottery', {'activityId': activity_id, 'activityCode': activity_code},
+                                           sign_key='activity:lottery')
+                if str((draw.get('meta') or {}).get('code')) != '200':
+                    self.log('个人成长季: 抽奖失败 ' + response_summary(draw))
+                    break
+                self.log('个人成长季: ' + str((draw.get('result') or {}).get('prizeName') or '未中奖'), notify=True)
+                time.sleep(1.5)
+        except Exception as e:
+            self.log(f'个人成长季异常: {type(e).__name__}')
+
+    def movie_request(self, token, path, payload=None, key=None, method='post'):
+        headers = self.island_headers(token)
+        headers['Referer'] = 'https://panservice.mail.wo.cn/h5/activitymobile/movieInvitation?activityId=MzQ%3D&touchpoint=300500030001&token=' + token
+        body = dict(payload or {})
+        if key:
+            stamp = self.session.post('https://panservice.mail.wo.cn/activity/getTimestamp',
+                                      json={'key': key}, headers=headers, timeout=20).json().get('result') or {}
+            if not stamp.get('nonce') or stamp.get('timestamp') is None:
+                self.log('电影活动: 获取签名时间戳失败')
+                return {}
+            body.update(activityId='MzQ=', nonce=stamp['nonce'], timestamp=stamp['timestamp'])
+            body['sign'] = self.hometown_sign_payload(body)
+        url = 'https://panservice.mail.wo.cn' + path
+        if method == 'get':
+            return self.session.get(url, params=body, headers=headers, timeout=20).json()
+        return self.session.post(url, json=body, headers=headers, timeout=20).json()
+
+    def movie_task(self, is_query_only=False):
+        self.log('==== 联通请您看电影 ====')
+        try:
+            entry = self.openPlatLineNew('https://contact.bol.wo.cn/market')
+            if not entry or not entry.get('ticket'):
+                return
+            stamp, seq = int(time.time()*1000), random.randint(100000, 189999)
+            sign = hashlib.md5(f'HandheldHallAutoLogin{stamp}{seq}100002'.encode()).hexdigest()
+            body = {'header': {'key': 'HandheldHallAutoLogin', 'resTime': stamp, 'reqSeq': seq,
+                               'channel': '100002', 'version': '', 'sign': sign},
+                    'body': {'clientId': '1001000165', 'ticket': entry['ticket']}}
+            headers = {'User-Agent': ONLINE_UA, 'Content-Type': 'application/json',
+                       'client-id': '1001001000', 'x-yp-client-id': '1001001000',
+                       'origin': 'https://panservice.mail.wo.cn', 'x-requested-with': 'com.sinovatech.unicom.ui'}
+            response = self.session.post('https://panservice.mail.wo.cn/wohome/dispatcher',
+                                         data=json.dumps(body), headers=headers, timeout=20).json()
+            token = ((response.get('RSP') or {}).get('DATA') or {}).get('token')
+            if not token:
+                self.log('电影活动: 云盘登录失败')
+                return
+            if is_query_only:
+                self.log('电影活动: [查询模式] 登录成功，跳过领取、转存和抽奖')
+                return
+            status = self.movie_request(token, '/activity/movie/claim/status', key='activity:movie:activate')
+            if str((status.get('meta') or {}).get('code')) == '200' and status.get('result') is True:
+                self.log('电影活动: 会员卡已领取')
+            else:
+                claimed = self.movie_request(token, '/activity/movie/claim', key='activity:movie:activate')
+                self.log('电影活动: 领取会员卡 ' + ('成功' if str((claimed.get('meta') or {}).get('code')) == '200' else response_summary(claimed)))
+            time.sleep(1)
+            result = self.movie_request(token, '/wohome/open/v1/queryCardContent', {'pageNo': 1, 'pageSize': 3})
+            videos = (((result.get('result') or {}).get('data') or {}).get('videos') or [])
+            for video in videos:
+                self.movie_request(token, '/wohome/open/v1/judgeFileTransferStatus',
+                                   {'fileUniqueValue': video.get('fileUniqueValue', '')})
+                body = {k: video.get(k, '') for k in ('icron', 'fileSize', 'fileUniqueValue', 'fileDetailLink', 'subtitle', 'title')}
+                body.update(clientId='1001000221', activityId='MzQ=', fileName=video.get('title', '影视内容'))
+                moved = self.movie_request(token, '/wohome/open/v1/woFileTransfer', body)
+                message = '成功' if str((moved.get('meta') or {}).get('code')) == '200' else response_summary(moved)
+                self.log(f"电影活动: 转存 {video.get('title', '')[:30]} {message}")
+                time.sleep(2)
+            if videos:
+                time.sleep(5)
+            counts = self.movie_request(token, '/activity/lottery/lottery-times', {'activityId': 'MzQ='}, method='get')
+            count = safe_int(counts.get('result'), 0)
+            self.log(f'电影活动: 剩余抽奖次数 {count}')
+            for _ in range(count):
+                draw = self.movie_request(token, '/activity/lottery', key='activity:lottery')
+                if str((draw.get('meta') or {}).get('code')) != '200':
+                    self.log('电影活动: 抽奖失败 ' + response_summary(draw))
+                    break
+                prize = draw.get('result') or {}
+                self.log(f"电影活动: 抽奖 {prize.get('prizeName', '未中奖')}", notify=True)
+                time.sleep(1.5)
+        except Exception as e:
+            self.log(f'电影活动异常: {type(e).__name__}')
+
+    def kcard_request(self, session, path, data=None):
+        response = session.post('https://kapi.10010.com/kcard-anniversary/10th/lottery/act10684' + path,
+                                data=data or {}, headers={'Content-Type': 'application/x-www-form-urlencoded',
+                                'Origin': 'https://txwk.10010.com', 'Referer': 'https://txwk.10010.com/'}, timeout=20)
+        result = response.json()
+        if str(result.get('code')) != '00000':
+            self.log(f'王卡周年: {path} {response_summary(result)}')
+            return None
+        return result.get('data') or {}
+
+    def kcard_task(self, is_query_only=False):
+        self.log('==== 王卡十周年 ====')
+        raw = requests.Session()
+        raw.verify = self.session.verify
+        raw.trust_env = self.session._session.trust_env
+        raw.proxies.update(self.session.proxies)
+        raw.cookies.update(self.session.cookies)
+        raw.headers.update({'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 unicom{version:iphone_c@13.0200};ltst;OSVersion/16.6',
+                            'Accept': 'application/json, text/plain, */*'})
+        raw = FailoverSession(raw, self)
+        try:
+            city = next((str(item.get('cityCode')) for item in self.city_info if item.get('cityCode')), '1')
+            cookies = {'PvSessionId': datetime.now().strftime('%Y%m%d%H%M%S') + self.uuid.upper(),
+                       'devicedId': self.uuid.upper(), 'c_mobile': self.account_mobile, 'u_account': self.account_mobile,
+                       'c_version': 'iphone_c@13.0200', 'city': f'036|{city}|90063345|-99',
+                       'ecs_token': self.ecs_token, 't3_token': self.t3_token, 'login_type': '01'}
+            for key, value in cookies.items():
+                raw.cookies.set(key, str(value or ''), domain='.10010.com')
+            target = 'https://txwk.10010.com/KCard/wxCommon/goto_direct?state=KCARD_TENTH_ANNIVERSARY_INDEX&channel=st1&ADTAG=st1'
+            raw.get('https://txwk.10010.com/KCardAuth/redirect', params={'redirectUrl': target},
+                    headers={'Referer': 'https://txwk.10010.com/', 'Origin': 'https://txwk.10010.com'}, timeout=20)
+            user = self.kcard_request(raw, '/user')
+            if user is None:
+                return
+            self.log(f"王卡周年: 拾光豆 {user.get('leftBean', 0)}")
+            if is_query_only:
+                return
+            calendar = self.kcard_request(raw, '/task/sign-calendar')
+            if calendar is not None and not calendar.get('todaySigned'):
+                sign = self.kcard_request(raw, '/task/complete', {'taskId': 'TASK_ID_SIGN', 'type': 1})
+                if sign is not None:
+                    self.log(f"王卡周年: 签到 +{sign.get('beanCount', 0)} 豆")
+            tasks = self.kcard_request(raw, '/task/detail')
+            for task in (tasks or {}).get('taskList', []):
+                task_id = task.get('taskId')
+                if task_id not in ('TASK_ID_BROWSE_RENEWAL', 'TASK_ID_BROWSE_ECOLOGY', 'TASK_ID_DOWNLOAD_APP'):
+                    continue
+                status = safe_int(task.get('status'), 0)
+                for _ in range(2):
+                    if status == 2:
+                        break
+                    done = self.kcard_request(raw, '/task/complete', {'taskId': task_id, 'type': 1 if status == 0 else 2})
+                    if done is None:
+                        break
+                    if done.get('beanCount'):
+                        self.log(f"王卡周年: {task.get('taskName', task_id)} +{done['beanCount']} 豆")
+                        break
+                    refreshed = self.kcard_request(raw, '/task/detail')
+                    status = next((safe_int(t.get('status'), status) for t in (refreshed or {}).get('taskList', []) if t.get('taskId') == task_id), status)
+            if not globalConfig.get('market_config', {}).get('run_draw', True):
+                return
+            user = self.kcard_request(raw, '/user')
+            left = safe_int((user or {}).get('leftBean'), 0)
+            for _ in range(max(0, safe_int(os.environ.get('DRAW_MAX', '25'), 25))):
+                if left < 10:
+                    break
+                draw = self.kcard_request(raw, '/go')
+                if draw is None:
+                    break
+                before, left = left, safe_int(draw.get('leftBean'), 0)
+                for prize in draw.get('detail') or []:
+                    self.log(f"王卡周年: {prize.get('prizeName', '未中奖')}，余 {left} 豆", notify=True)
+                if left == before:
+                    self.log('王卡周年: 余豆未变化，停止抽奖')
+                    break
+        except Exception as e:
+            self.log(f'王卡周年异常: {type(e).__name__}')
+        finally:
+            raw.close()
+
+    def customer_day_headers(self, token, path=None):
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 unicom{version:iphone_c@13.0100};ltst;OSVersion/16.6',
+            'Accept': 'application/json, text/plain, */*',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Origin': 'https://c.10010.com', 'Referer': 'https://c.10010.com/',
+            'client_id': 'webApp', 'client_secret': 'webApp', 'member_code': token,
+        }
+        if path:
+            stamp = str(int(time.time() * 1000))
+            parts = path.rstrip('/').split('/')
+            prefix = '' if 'api-' in parts[-2] else parts[-2]
+            headers.update({
+                'Content-Type': 'application/json', 'Authorization': 'bearer ' + token,
+                'teatime': stamp,
+                'tea': hashlib.sha256((prefix + parts[-1] + stamp + token).encode()).hexdigest(),
+            })
+        return headers
+
+    def customer_day_post(self, token, path, payload):
+        try:
+            response = self.session.post(
+                'https://c.10010.com/ocp' + path, json=payload,
+                headers=self.customer_day_headers(token, path), timeout=15, allow_replay=False,
+            )
+            data = response.json() if response is not None else None
+            return data if isinstance(data, dict) else None
+        except Exception as e:
+            self.log(f'客户日: {path.rsplit("/", 1)[-1]} 请求失败 {type(e).__name__}')
+            return None
+
+    def customer_day_login(self):
+        city = next((str(item.get('cityCode')) for item in self.city_info if item.get('cityCode')), '1')
+        cookie = (f'PvSessionId={datetime.now().strftime("%Y%m%d%H%M%S")}{self.uuid};'
+                  f'c_mobile={self.account_mobile};c_version=iphone_c@13.0100;'
+                  f'city=036|{city}|90063345|-99;devicedId={self.uuid};'
+                  f'ecs_token={self.ecs_token};t3_token={getattr(self, "t3_token", "")}')
+        response = self.session.get(
+            'https://m.client.10010.com/mobileService/openPlatform/openPlatLine.htm',
+            params={'to_url': 'https://club.10010.com/index.html'},
+            headers={'User-Agent': self.customer_day_headers('')['User-Agent'], 'Cookie': cookie},
+            allow_redirects=False, timeout=15,
+        )
+        location = response.headers.get('Location', '') if response is not None else ''
+        ticket = parse_qs(urlparse(location).query).get('ticket', [''])[0]
+        if not ticket:
+            self.log('客户日: 未取得活动票据')
+            return ''
+        response = self.session.post(
+            'https://c.10010.com/ocp/api-auth/oauth/woapp/login',
+            data={'ticket': ticket, 'channel': 'woapp'}, headers=self.customer_day_headers(''), timeout=15,
+        )
+        result = response.json() if response is not None else {}
+        token = (result.get('data') or {}).get('accesstoken', '')
+        if not token:
+            self.log('客户日: 活动登录失败')
+        return token
+
+    def customer_day_play(self, token, play_day):
+        result = self.customer_day_post(token, '/api-lucky/activity/11/playStart',
+                                        {'act_id': 784, 'ap_id': '2120723737648041984'})
+        if not result or str(result.get('code')) != '0':
+            self.log(f'客户日: 开始翻牌失败 {(result or {}).get("msg", "响应未知")}')
+            return False
+        data = result.get('data') or {}
+        venue = data.get('venue') or {}
+        cards = data.get('cardList') or venue.get('cardList')
+        session_id = data.get('playSessionId') or venue.get('playSessionId')
+        if not isinstance(cards, list) or not cards or not session_id:
+            self.log('客户日: 缺少卡牌或游戏会话，停止结算')
+            return False
+        groups = {}
+        for index, card in enumerate(cards):
+            if not isinstance(card, dict) or not card.get('key'):
+                self.log('客户日: 卡牌数据不完整，停止结算')
+                return False
+            groups.setdefault(str(card['key']), []).append(index)
+        if any(len(indexes) % 2 for indexes in groups.values()):
+            self.log('客户日: 卡牌无法完整配对，停止结算')
+            return False
+        flip_times = []
+        for indexes in groups.values():
+            for _ in indexes:
+                flip_times.append(int(time.time() * 1000))
+                time.sleep(random.uniform(0.4, 0.8))
+        result = self.customer_day_post(token, '/api-lucky/activity/11/playSubmit', {
+            'act_id': 784, 'ap_id': '2120723737648041984', 'playDay': play_day,
+            'playSessionId': session_id, 'flipTimes': sorted(flip_times),
+        })
+        if result and str(result.get('code')) == '0':
+            self.log(f'客户日: 翻牌通关，用时 {(result.get("data") or {}).get("playCostTime", "?")} 秒')
+            return True
+        self.log(f'客户日: 翻牌结算未确认 {(result or {}).get("msg", "响应未知")}')
+        return False
+
+    def customer_day_key(self, token):
+        result = self.customer_day_post(token, '/api-lucky/activity/createKey',
+                                       {'apId': '2120723737648041984', 'code': token})
+        return result.get('msg', '') if result and str(result.get('code')) == '0' else ''
+
+    def customer_day_draw_count(self, token):
+        key = self.customer_day_key(token)
+        if not key:
+            return -1
+        result = self.customer_day_post(token, '/api-lucky/winAward/getLeaveDrawLottery',
+                                       {'act_id': '784', 'ap_id': '2120723737648041984', 'code': key})
+        if not result or str(result.get('code')) != '0':
+            return -1
+        return safe_int((result.get('data') or {}).get('leaveCount'), -1)
+
+    def customer_day_task(self, is_query_only=False):
+        if datetime.now().strftime('%Y%m') != '202611':
+            return
+        self.log('==== 11月客户日 ====')
+        try:
+            token = self.customer_day_login()
+            if not token:
+                return
+            result = self.customer_day_post(token, '/api-lucky/activity/11/init',
+                                           {'act_id': '784', 'ap_id': '2120723737648041984'})
+            if not result or str(result.get('code')) != '0':
+                self.log(f'客户日: 活动不可用 {(result or {}).get("msg", "响应未知")}')
+                return
+            data = result.get('data') or {}
+            venue = data.get('venue') or data
+            play_day = venue.get('playDay') or datetime.now().strftime('%Y-%m-%d')
+            attempts = (venue.get('uvipInfo') or {}).get('playNum') if venue.get('first') is True else venue.get('playNumLeft')
+            count = self.customer_day_draw_count(token)
+            self.log(f'客户日: 挑战次数 {attempts if attempts is not None else "未知"}，抽奖次数 {count if count >= 0 else "查询失败"}')
+            if is_query_only:
+                return
+            if attempts is None or safe_int(attempts, 0) > 0:
+                self.customer_day_play(token, play_day)
+            result = self.customer_day_post(token, '/api-lucky/activity/11/invitation',
+                                           {'act_id': '784', 'ap_id': '2120723737648041984', 'playDay': play_day})
+            self.log('客户日: 分享次数领取成功' if result and str(result.get('code')) == '0' and result.get('msg') == '成功'
+                     else '客户日: 分享次数未增加或已达上限')
+            story = os.environ.get('UNICOM_CUSTOMER_STORY', '').strip()
+            if story:
+                result = self.customer_day_post(token, '/api-lucky/activity/11/writeStory', {
+                    'act_id': '784', 'ap_id': '2120723737648041984', 'storyContent': story,
+                    'account': '', 'isAgreePublish': '0', 'isNotice': '0',
+                })
+                if result and str(result.get('code')) == '0':
+                    first = bool((result.get('data') or {}).get('first'))
+                    self.log('客户日: 投稿首次奖励已领取' if first else '客户日: 已投稿，无重复奖励')
+                else:
+                    self.log('客户日: 投稿结果未确认')
+            if not globalConfig.get('market_config', {}).get('run_draw', True):
+                return
+            for _ in range(30):
+                before = self.customer_day_draw_count(token)
+                if before <= 0:
+                    break
+                key = self.customer_day_key(token)
+                if not key:
+                    break
+                result = self.customer_day_post(token, '/api-lucky/winAward/drawLottery',
+                                               {'act_id': '784', 'ap_id': '2120723737648041984', 'code': key})
+                if not result:
+                    self.log('客户日: 抽奖结果未知，停止继续请求')
+                    break
+                prize = result.get('data')
+                message = str(result.get('msg') or '')
+                if str(result.get('code')) == '0' and isinstance(prize, dict):
+                    self.log(f'客户日: {prize.get("la_name") or prize.get("name") or "本次未中奖"}', notify=True)
+                elif '未中奖' in message or '遗憾' in message:
+                    self.log('客户日: 本次未中奖')
+                else:
+                    self.log(f'客户日: 抽奖未确认 {message}')
+                    break
+                time.sleep(1)
+                after = self.customer_day_draw_count(token)
+                if after < 0 or after >= before:
+                    self.log('客户日: 剩余次数未确认减少，停止抽奖')
+                    break
+        except Exception as e:
+            self.log(f'客户日异常: {type(e).__name__}')
+
+    def island_headers(self, token):
+        return {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) LianTongYunPan/6.0.0 (iPhone; iOS 16.6)",
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "X-YP-GRAY-FLAG": "undefined",
+            "requestTime": str(int(time.time() * 1000)),
+            "clientId": "1001000165", "X-YP-Client-Id": "1001000165",
+            "Access-Token": token, "X-YP-Access-Token": token, "token": token,
+            "X-SH-Access-Token": "", "source-type": "woapi",
+            "Origin": "https://panservice.mail.wo.cn",
+            "Referer": f"https://panservice.mail.wo.cn/h5/activitymobile/cmf2026/home?activityId=NDA%3D&touchpoint=300300010005&token={token}",
+        }
+
+    def island_request(self, token, path, payload=None, key=None, method="post"):
+        headers = self.island_headers(token)
+        body = dict(payload or {})
+        if key:
+            result = self.session.post(
+                "https://panservice.mail.wo.cn/activity/getTimestamp",
+                json={"key": key}, headers=headers, timeout=20,
+            ).json()
+            stamp = result.get("result") or {}
+            if not stamp.get("nonce") or stamp.get("timestamp") is None:
+                self.log("海岛逐浪: 获取签名时间戳失败")
+                return {}
+            body.update({"activityId": ISLAND_ACTIVITY_ID, "nonce": stamp["nonce"], "timestamp": stamp["timestamp"]})
+            body["sign"] = self.hometown_sign_payload(body)
+        url = "https://panservice.mail.wo.cn" + path
+        if method == "get":
+            return self.session.get(url, params=body, headers=headers, timeout=20).json()
+        return self.session.post(url, json=body, headers=headers, timeout=20).json()
+
+    def island_ai_video(self, token):
+        result = self.island_request(token, "/api-user/api/user/ticket")
+        ticket = (result.get("result") or {}).get("ticket")
+        if not ticket:
+            self.log("海岛逐浪: AI入戏未获取到登录凭据")
+            return
+        base = "https://mgcact.api.mgtv.com"
+        headers = {
+            "User-Agent": self.island_headers(token)["User-Agent"],
+            "Accept": "application/json, text/plain, */*", "Content-Type": "application/json",
+            "Origin": "https://pop.mgtv.com", "Referer": "https://pop.mgtv.com/",
+            "sec-fetch-site": "same-site", "sec-fetch-dest": "empty", "sec-fetch-mode": "cors",
+            "accept-language": "zh-CN,zh-Hans;q=0.9",
+        }
+        login = self.session.get(base + "/api/cu/login", params={"ticket": ticket, "t": int(time.time() * 1000)}, headers=headers, timeout=30).json()
+        mgtv_ticket = (login.get("data") or {}).get("ticket")
+        if not mgtv_ticket:
+            self.log(f"海岛逐浪: AI入戏登录失败 {response_summary(login)}")
+            return
+        self.session.get(base + "/api/cu/popup/check", params={"ticket": mgtv_ticket, "t": int(time.time() * 1000)}, headers=headers, timeout=30)
+
+        def submit():
+            return self.session.post(base + "/api/cu/video/template/submit", json={
+                "ticket": mgtv_ticket, "t": int(time.time() * 1000),
+                "templateId": "2097593536866250752", "index": 0,
+                "imgUrl": "pKPC6_6Z2fplLfkZ/vMTfjpZKo/VOKdkYe5CIZtnnkh1R1BrpUdK+X6YenhkNURCorNuZf",
+            }, headers=headers, timeout=30).json()
+
+        result = submit()
+        if not (result.get("data") or {}).get("taskId") and "权益扣减失败" in str(result.get("msg", "")):
+            grant = self.session.get(base + "/api/cu/offlineSubscribe", params={"ticket": mgtv_ticket, "t": int(time.time() * 1000)}, headers=headers, timeout=30).json()
+            if (grant.get("data") or {}).get("success") == 1:
+                time.sleep(10)
+                result = submit()
+            else:
+                self.log(f"海岛逐浪: AI入戏权益未满足 {response_summary(grant)}")
+                return
+        if (result.get("data") or {}).get("taskId"):
+            self.log("海岛逐浪: AI入戏制作已提交")
+        else:
+            self.log(f"海岛逐浪: AI入戏未完成 {response_summary(result)}")
+
+    def island_task(self, token):
+        self.log("==== 云盘海岛逐浪应援 ====")
+        activity = {"activityId": ISLAND_ACTIVITY_ID}
+        try:
+            status = self.island_request(token, "/activity/activity-status", activity, method="get")
+            if (status.get("result") or {}).get("activityStatus") != 1:
+                self.log("海岛逐浪: 活动未开放，跳过")
+                return
+            activated = self.island_request(token, "/activity/task/activate", activity)
+            if str((activated.get("meta") or {}).get("code")) != "200":
+                self.log(f"海岛逐浪: 激活失败 {response_summary(activated.get('meta') or activated)}")
+                return
+            progress = self.island_request(token, "/activity/user/levelProgress", activity)
+            level = (progress.get("result") or {}).get("maxPassLevel")
+            if level is None or safe_int(level) < 2:
+                bind = self.island_request(token, "/activity/user/bindInfo", activity, method="get")
+                poster = bind.get("result") or {}
+                if not poster.get("fid"):
+                    posters = self.island_request(token, "/activity/poster/list", activity, method="get").get("result") or []
+                    poster = posters[0] if posters else {}
+                if poster.get("fid"):
+                    moved = self.island_request(token, "/wohome/open/v1/ai/moveFile2Person", {
+                        **activity, "fids": [poster["fid"]], "taskType": 10, "fileType": 2,
+                        "fileName": poster.get("fileName") or f"披荆斩棘2026-{poster.get('targetName') or '哥哥'}.jpg",
+                        "directoryId": 0, "additionalParams": {"aiHeaderSubType": 0},
+                    })
+                    self.log(f"海岛逐浪: 海报转存 {response_summary(moved.get('meta') or moved)}")
+            panel = self.island_request(token, "/activity/islandWaves/task2/checkin/panel", {"month": datetime.now().strftime("%Y-%m")}, key="activity:island:activate")
+            if str((panel.get("meta") or {}).get("code")) == "200":
+                if (panel.get("result") or {}).get("canCheckinToday"):
+                    signed = self.island_request(token, "/activity/islandWaves/task2/checkin/submit", key="activity:island:activate")
+                    self.log(f"海岛逐浪: 签到 {response_summary(signed.get('meta') or signed)}", notify=True)
+                else:
+                    self.log("海岛逐浪: 今日已签到")
+            try:
+                self.island_ai_video(token)
+            except Exception as e:
+                self.log(f"海岛逐浪: AI入戏异常 {type(e).__name__}")
+            times = self.island_request(token, "/activity/lottery/lottery-times", activity, method="get")
+            count = safe_int(times.get("result"))
+            self.log(f"海岛逐浪: 剩余抽奖次数 {count}")
+            for _ in range(count):
+                result = self.island_request(token, "/activity/lottery", key="activity:lottery")
+                if str((result.get("meta") or {}).get("code")) != "200":
+                    self.log(f"海岛逐浪: 抽奖失败 {response_summary(result.get('meta') or result)}")
+                    break
+                self.log(f"海岛逐浪: 抽奖获得 {(result.get('result') or {}).get('prizeName', '未知奖品')}", notify=True)
+                time.sleep(1.5)
+        except Exception as e:
+            self.log(f"海岛逐浪: 请求异常 {type(e).__name__}")
 
     # ============ 云盘家乡打卡活动 ============
     def hometown_aes_encrypt(self, plaintext, key, iv=HOMETOWN_AES_IV):
@@ -2387,9 +3125,9 @@ class UserService:
                 json={"activityId": HOMETOWN_LOTTERY_ACTIVITY_ID, "provinceCode": province_code, "provinceName": province_name},
                 timeout=15,
             ).json()
-            msg = res.get("msg") or (res.get("meta") or {}).get("message") or "开启成功"
+            msg = res.get("msg") or (res.get("meta") or {}).get("message") or "响应未包含业务状态"
             self.log(f"家乡打卡: 开启结果 {msg}")
-            return True
+            return str((res.get("meta") or {}).get("code")) == "200"
         except Exception as e:
             self.log(f"家乡打卡: 开启活动出错 {e}")
             return False
@@ -2408,6 +3146,7 @@ class UserService:
             return False
 
     def hometown_upload(self, token):
+        self.hometown_uploaded_files = []
         if not self.hometown_ensure_material():
             self.log("家乡打卡: 上传失败，素材文件不存在且下载失败")
             return False
@@ -2420,7 +3159,7 @@ class UserService:
             batch_no = datetime.now().strftime("%Y%m%d%H%M%S")
             file_info_plain = (
                 '{"spaceType":"0","directoryId":"0","batchNo":"' + batch_no +
-                '","fileName":"8648","fileSize":6376590,"fileType":"1"}'
+                '","fileName":"8648","fileSize":' + str(fsize) + ',"fileType":"1"}'
             )
             file_info = self.hometown_aes_encrypt(file_info_plain, token[:16].ljust(16)[:16])
             rs = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=6))
@@ -2456,8 +3195,18 @@ class UserService:
                     timeout=60,
                     verify=False,
                 )
-            self.log(f"家乡打卡: 文件上传 {r.status_code}")
-            return r.status_code == 200
+            try:
+                result = r.json()
+            except ValueError:
+                self.log(f"家乡打卡: 文件上传 HTTP {r.status_code}，返回非JSON")
+                return False
+            code = str(result.get("code", (result.get("meta") or {}).get("code", "")))
+            success = r.status_code == 200 and code in ("0000", "0", "200")
+            fid = (result.get("data") or {}).get("fid")
+            if success and fid:
+                self.hometown_uploaded_files.append({"id": fid, "type": "1"})
+            self.log(f"家乡打卡: 文件上传 {'成功' if success else '失败'} {response_summary(result)}")
+            return success
         except Exception as e:
             self.log(f"家乡打卡: 文件上传失败 {e}")
             return False
@@ -2495,26 +3244,13 @@ class UserService:
             self.log(f"家乡打卡: 抽奖出错 {e}")
 
     def hometown_cleanup_uploaded(self):
-        # 清除上传到云盘根目录的 8648 垃圾文件, 避免堆积
+        # Only delete file IDs returned by this run's upload.
         try:
-            matched = []
-            seen = set()
-            for page_num in range(4):
-                data = self.query_all_files_cloud("0", "0", page_num, 500)
-                page_files = data.get("files") or []
-                if not page_files:
-                    break
-                for item in page_files:
-                    fid = item.get("id")
-                    fname = str(item.get("name", "")).strip()
-                    if fid and fid not in seen and fname in ("8648", "kele.jpg"):
-                        seen.add(fid)
-                        matched.append(item)
-                if len(page_files) < 500:
-                    break
+            matched = getattr(self, "hometown_uploaded_files", [])
             if matched:
-                self.delete_root_files_cloud(matched, "0")
-                self.log(f"家乡打卡: 已清理上传的垃圾文件 {len(matched)} 个")
+                deleted = self.delete_root_files_cloud(matched, "0")
+                self.log(f"家乡打卡: 已清理本次上传文件 {deleted} 个")
+                self.hometown_uploaded_files = []
         except Exception as e:
             self.log(f"家乡打卡: 清理上传文件异常 {e}")
 
@@ -2591,7 +3327,8 @@ class UserService:
             self.log(f"安全管家: getAuthToken_sec 异常: {e}")
 
     def getTicketForJF_sec(self):
-        if not getattr(self, 'sec_token', None):
+        token = getattr(self, 'sec_wx_token', '') or getattr(self, 'sec_token', '')
+        if not token:
             self.log("安全管家 getTicketForJF_sec 缺少 token，跳过")
             return
         try:
@@ -2599,10 +3336,12 @@ class UserService:
             headers1 = {
                 "User-Agent": "ChinaUnicom4.x/12.3.1 (com.chinaunicom.mobilebusiness; build:77; iOS 16.6.0) Alamofire/4.7.3 unicom{version:iphone_c@12.0301}",
                 "Content-Type": "application/json",
-                "auth-sa-token": self.sec_token,
+                "auth-sa-token": token,
                 "clientType": "uasp_unicom_applet"
             }
             data1 = { "productId": "91311616", "phone": self.account_mobile }
+            if getattr(self, 'sec_wx_token', ''):
+                headers1.update(self.sec_wx_headers())
             res1 = self.session.post(url1, json=data1, headers=headers1).json()
             if res1.get('data'):
                 self.sec_ticket = res1['data'].get('ticket')
@@ -2618,8 +3357,9 @@ class UserService:
             }
             if hasattr(self, 'sec_jeaId'):
                 headers2["Cookie"] = f"_jea_id={self.sec_jeaId}"
-            res2 = self.session.post(url2, json={"activityId": "s747395186896173056", "partnersId": "1702"}, headers=headers2)
-            res2 = self.session.post(url2, json={"activityId": "s747395186896173056", "partnersId": "1702"}, headers=headers2)
+            if getattr(self, 'sec_jf_request_id', ''):
+                headers2['jfRequestId'] = self.sec_jf_request_id
+            res2 = self.session.post(url2, json={"activityId": "s768585605959178240", "partnersId": "1702"}, headers=headers2, timeout=10)
             for cookie in self.session.cookies:
                 if cookie.name == '_jea_id':
                     self.sec_jeaId = cookie.value
@@ -2635,23 +3375,7 @@ class UserService:
             return self.sec_secretKey
         if not getattr(self, 'sec_ticket', None):
             return None
-        headers = {
-            'Accept': 'application/json, text/plain, */*',
-            'Content-Type': 'application/json',
-            'User-Agent': "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 unicom{version:iphone_c@12.0301};ltst;OSVersion/16.6",
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive',
-            'Sec-Fetch-Site': 'same-origin',
-            'Sec-Fetch-Mode': 'cors',
-            'Sec-Fetch-Dest': 'empty',
-            'Origin': 'https://m.jf.10010.com',
-            'Host': 'm.jf.10010.com',
-            'clienttype': 'uasp_unicom_applet',
-            'partnersid': '1702',
-            'ticket': unquote(self.sec_ticket),
-        }
-        if hasattr(self, 'sec_jeaId') and self.sec_jeaId:
-            headers['Cookie'] = f"_jea_id={self.sec_jeaId};"
+        headers = self._sec_jf_headers()
         try:
             res = self.session.get("https://m.jf.10010.com/jf-external-application/jftask/getSecretKey", headers=headers, timeout=10).json()
             secret = res.get('data', {}).get('secretKey')
@@ -2680,7 +3404,7 @@ class UserService:
             'x-request-signature': signature,
         }
 
-    def sec_uca_post(self, url_path, body):
+    def sec_uca_post(self, url_path, body, client_type=None):
         try:
             headers = {
                 "clientType": "uasp_unicom_applet",
@@ -2689,6 +3413,10 @@ class UserService:
                 "Accept": "*",
                 "User-Agent": "ChinaUnicom4.x/12.3.1 (com.chinaunicom.mobilebusiness; build:77; iOS 16.6.0) Alamofire/4.7.3 unicom{version:iphone_c@12.0301}"
             }
+            if getattr(self, 'sec_wx_token', ''):
+                headers.update(self.sec_wx_headers())
+            if client_type:
+                headers['clientType'] = client_type
             return self.session.post(url_path, json=body, headers=headers, timeout=10).json()
         except Exception as e:
             self.log(f"安全管家: uca_post 异常: {e}")
@@ -2697,18 +3425,156 @@ class UserService:
     def addToBlacklist_sec(self):
         url = "https://uca.wo116114.com/sjgj/woAssistant/umm/configs/v1/config?product_line=uasp&entry_point=h5&entry_point_id=wxdefbc1986dc757a6"
         self.sec_uca_post(url, {
-            "productId": "91242950", "operationType": 1, "type": 1,
-            "contents": [{"checked": True, "configTime": None, "nickname": None, "contentTag": "疑似诈骗", "content": "13088330789"}]
+            "productId": "91311621853", "blacklistSource": 0, "operationType": 0, "type": 1,
+            "contents": [{"contentTag": "", "content": "13088330789"}]
         })
         time.sleep(2)
         self.sec_uca_post(url, {
-            "productId": "91242950", "blacklistSource": 0, "type": 1, "operationType": 0,
-            "contents": [{"contentTag": "疑似诈骗", "content": "13088330789"}]
+            "productId": "91311621853", "type": 1, "operationType": 1,
+            "contents": [{"contentTag": "疑似诈骗", "content": "13088330789", "nickname": "", "configTime": None}]
         })
 
+    def sec_wx_headers(self):
+        token = getattr(self, 'sec_wx_token', '')
+        headers = {'Content-Type': 'application/json', 'token': token, 'auth-sa-token': token,
+                   'Authorization': token, 'clientType': 'wxMini',
+                   'User-Agent': COMMON_CONSTANTS['UA'],
+                   'Referer': 'https://servicewechat.com/wx1e83eef922822ee0/255/page-frame.html'}
+        if getattr(self, 'sec_jf_request_id', ''):
+            headers['Jf-RequestId'] = self.sec_jf_request_id
+        return headers
+
+    def sec_get_jf_request_id(self):
+        self.sec_jf_request_id = ''
+        if not getattr(self, 'sec_wx_token', ''):
+            return False
+        stamp = str(int(time.time() * 1000))
+        appid, user, secret = 'yhs2025267d68f887f7109193cloud01', 'jifenyunhanshu', '416anew96d89e645yhs'
+        headers = self.sec_wx_headers()
+        headers.update({'appid': appid, 'user': user, 'ts': stamp,
+                        'sign': hashlib.md5(f'{appid}&{secret}&{user}&{stamp}'.encode()).hexdigest()[:16]})
+        result = self.session.post('https://uca.wo116114.com/sjgj/openapi/v1/jifenTask/getRequestId',
+            json={'openId': self.sec_xcx_openid, 'token': self.sec_wx_token}, headers=headers, timeout=15).json()
+        if result.get('code') == 0:
+            self.sec_jf_request_id = (result.get('data') or {}).get('requestId', '')
+        return bool(self.sec_jf_request_id)
+
+    def sec_wx_login(self):
+        self.sec_wx_token = ''
+        self.sec_xcx_openid = ''
+        self.sec_jf_request_id = ''
+        if os.getenv('USE_WX_HOST', '0').lower() not in ('1', 'true', 'yes', 'y', 'on'):
+            return False
+        host = os.getenv('WX_HOST', '192.168.100.1:8001').strip().rstrip('/')
+        if not host.startswith(('http://', 'https://')):
+            host = 'http://' + host
+        try:
+            # The bridge is local; do not send it through the mobile-service proxy.
+            with requests.Session() as bridge:
+                bridge.trust_env = False
+                if UserService._wx_openid_map is None:
+                    mapping = {}
+                    accounts = bridge.get(host+'/accounts', timeout=10).json()
+                    if accounts.get('code') != 0:
+                        self.log('联通助理: 微信桥接账号列表不可用')
+                        return False
+                    for account in accounts.get('data') or []:
+                        if account.get('status') != 'alive' or not account.get('openid'):
+                            continue
+                        result = bridge.post(host+'/wxapp/getPhoneNumber',
+                            json={'ref': account['openid'], 'app_id': 'wx1e83eef922822ee0'}, timeout=15).json()
+                        raw = ((result.get('data') or {}).get('result') or {}).get('data')
+                        if result.get('code') == 0 and raw:
+                            phone = (json.loads(raw) if isinstance(raw, str) else raw).get('mobile')
+                            if phone:
+                                mapping[phone] = account['openid']
+                    UserService._wx_openid_map = mapping
+                openid = UserService._wx_openid_map.get(self.account_mobile or self.mobile)
+                if not openid:
+                    self.log('联通助理: 当前手机号未匹配微信桥接账号')
+                    return False
+                result = bridge.post(host+'/wxapp/getCode',
+                    json={'ref': openid, 'app_id': 'wx1e83eef922822ee0'}, timeout=15).json()
+                code = ((result.get('data') or {}).get('result') or {}).get('code')
+                if result.get('code') != 0 or not code:
+                    return False
+            result = self.session.post('https://ims.wo116114.com/api/Wx/xcxLogin',
+                json={'code': code, 'userid': '', 'account': ''}, headers=self.sec_wx_headers(), timeout=15).json()
+            if result.get('code') != 0:
+                self.log('联通助理: 微信小程序登录失败，继续使用联通票据')
+                return False
+            self.sec_wx_token = (result.get('msg') or {}).get('token', '')
+            self.sec_xcx_openid = (result.get('data') or {}).get('xcx_openid', '')
+            self.sec_get_jf_request_id()
+            self.log('联通助理: 微信登录完成，已获取积分请求标识' if self.sec_jf_request_id else '联通助理: 微信已登录，积分请求标识获取失败')
+            return bool(self.sec_wx_token)
+        except Exception as e:
+            self.log(f'联通助理: 微信桥接异常 {type(e).__name__}，继续使用联通票据')
+            return False
+
+    def sec_h5_jump(self, task_name):
+        if not getattr(self, 'sec_jf_request_id', ''):
+            return
+        targets = {'添加黑名单': 'blackNameList', '号码标记': 'search', '查看周报': 'weekly',
+                   '设置号段拦截': 'numSegment'}
+        for name, target in targets.items():
+            if name in task_name:
+                self.session.get('https://uca.wo116114.com/sjgj/uasp/distribute',
+                    params={'to': target, 'se': 'wxMini', 'clientType': 'wxMini',
+                            'wxmpToken': self.sec_wx_token, 'jfRequestId': self.sec_jf_request_id},
+                    headers=self.sec_wx_headers(), allow_redirects=False, timeout=10)
+                return
+
+    def sec_treasure_request(self, path, task_id=None):
+        payload = {'activityId': '7'}
+        if task_id is not None:
+            payload['taskId'] = task_id
+        headers = self.sec_wx_headers()
+        headers.update({'Content-Type': 'application/x-www-form-urlencoded', 'satoken': self.sec_wx_token,
+                        'Origin': 'https://vvm.wo116114.com', 'Referer': 'https://vvm.wo116114.com/activitys/'})
+        return self.session.post('https://vvm.wo116114.com/activitys/api/h5/activity/quarter/'+path,
+                                  data=payload, headers=headers, timeout=15).json()
+
+    def sec_treasure_task(self):
+        if not getattr(self, 'sec_wx_token', ''):
+            return
+        try:
+            result = self.session.post('https://ims.wo116114.com/api/activity/autoDrawPrize',
+                json={'activityId': 'uooooo'}, headers=self.sec_wx_headers(), timeout=15).json()
+            if result.get('code') == 0:
+                self.log('联通助理: 自动抽奖 ' + str((result.get('data') or {}).get('prizeName') or '未中奖'))
+            before = self.sec_treasure_request('getPointsHistory')
+            if before.get('code') != 0:
+                self.log('联通助理宝箱: ' + response_summary(before))
+                return
+            for _ in range(10):
+                shared = self.sec_treasure_request('shareToOther')
+                if shared.get('code') != 0:
+                    break
+                time.sleep(0.8)
+            result = self.sec_treasure_request('getPointsHistory')
+            score = ((result.get('data') or {}).get('quarterUserInfo') or {}).get('currentScore')
+            if result.get('code') == 0 and score is not None:
+                self.log(f'联通助理宝箱: 当前积分 {score}', notify=True)
+            if os.getenv('draw_lottery'):
+                for _ in range(2):
+                    result = self.sec_treasure_request('quarterDrawPrize')
+                    if result.get('code') != 0:
+                        break
+                    self.log('联通助理宝箱: ' + str((result.get('data') or {}).get('prizeName') or '未中奖'), notify=True)
+                    time.sleep(1)
+        except Exception as e:
+            self.log(f'联通助理宝箱异常: {type(e).__name__}')
+
     def markPhoneNumber_sec(self):
-        url = "https://uca.wo116114.com/sjgj/unicomAssistant/uasp/configs/v1/addressBook/saveTagPhone?product_line=uasp&entry_point=h5&entry_point_id=wxdefbc1986dc757a6"
-        self.sec_uca_post(url, {"productId": "91311616", "status": 0, "tagIds": [26], "tagPhoneNo": "13088330789"})
+        if not getattr(self, 'sec_wx_token', '') or not self.sec_get_jf_request_id():
+            self.log('联通助理: 号码标记需要微信桥接登录，跳过')
+            return False
+        result = self.session.post('https://ims.wo116114.com/api/markPhoneshild/saveMarkPhone',
+            json={'userId': '', 'markedNumber': '13088330789', 'flag': 999, 'callType': 2,
+                  'jfRequestId': self.sec_jf_request_id, 'markSourceInfo': '联通助理微信'},
+            headers=self.sec_wx_headers(), timeout=15).json()
+        return result.get('code') == 0
 
     def syncAddressBook_sec(self):
         url = "https://uca.wo116114.com/sjgj/unicomAssistant/uasp/configs/v1/addressBookBatchConfig?product_line=uasp&entry_point=h5&entry_point_id=edop_unicom_3a6cc75a"
@@ -2743,6 +3609,8 @@ class UserService:
                 "Content-Type": "application/json", "Accept": "*",
                 "User-Agent": "ChinaUnicom4.x/12.3.1 (com.chinaunicom.mobilebusiness; build:77; iOS 16.6.0) Alamofire/4.7.3 unicom{version:iphone_c@12.0301}"
             }
+            if getattr(self, 'sec_wx_token', ''):
+                headers.update(self.sec_wx_headers())
             self.session.post("https://ims.wo116114.com/api/AiAssistant/autoReply",
                               json={"history": [], "message": "1", "promptId": 10000}, headers=headers, timeout=10)
         except Exception as e:
@@ -2755,6 +3623,8 @@ class UserService:
                 "Content-Type": "application/json",
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B)"
             }
+            if getattr(self, 'sec_wx_token', ''):
+                headers.update(self.sec_wx_headers())
             self.session.post("https://ims.wo116114.com/api/Assistant/assis_save", json={
                 "page_type": 1, "old_ainumber": "XF0", "level": 3, "dialog": "0",
                 "opertype": 1, "videoimage": "", "speechtype": "06", "ainumber": "BD1"
@@ -2769,26 +3639,26 @@ class UserService:
                     "contents": [{"icon": "phone-fraud", "content": "1", "contentName": "疑似诈骗", "contentTag": "0", "name": "fraud"}]}
         on_body = {"productId": "91351080", "type": 3, "operationType": 0,
                    "contents": [{"contentTag": "0", "content": "0"}]}
-        self.sec_uca_post(url, off_body)
+        self.sec_uca_post(url, off_body, client_type='wxMini')
         time.sleep(2)
-        self.sec_uca_post(score_url, {"productId": "91311616"})
+        self.sec_uca_post(score_url, {"productId": "91311616"}, client_type='wxMini')
         time.sleep(2)
-        self.sec_uca_post(url, on_body)
+        self.sec_uca_post(url, on_body, client_type='wxMini')
         time.sleep(2)
-        self.sec_uca_post(score_url, {"productId": "91311616"})
+        self.sec_uca_post(score_url, {"productId": "91311616"}, client_type='wxMini')
         time.sleep(2)
-        self.sec_uca_post(url, off_body)
+        self.sec_uca_post(url, off_body, client_type='wxMini')
 
     def haoduan_sec(self):
         url = "https://uca.wo116114.com/sjgj/woAssistant/umm/configs/v1/config?product_line=uasp&entry_point=h5&entry_point_id=wxdefbc1986dc757a6"
         item_off = {"checked": True, "content": "1", "contentName": "拦截400开头的10位特服号码", "contentTag": "1"}
         item_on = {"checked": False, "content": "0", "contentName": "拦截400开头的10位特服号码", "contentTag": "1"}
         base = {"productId": "91351080", "type": 7, "operationType": 0}
-        self.sec_uca_post(url, {**base, "contents": [item_off]})
+        self.sec_uca_post(url, {**base, "contents": [item_off]}, client_type='wxMini')
         time.sleep(2)
-        self.sec_uca_post(url, {**base, "contents": [item_on]})
+        self.sec_uca_post(url, {**base, "contents": [item_on]}, client_type='wxMini')
         time.sleep(2)
-        self.sec_uca_post(url, {**base, "contents": [item_off]})
+        self.sec_uca_post(url, {**base, "contents": [item_off]}, client_type='wxMini')
 
     def ojbk_sec(self, taskCode):
         try:
@@ -2818,7 +3688,7 @@ class UserService:
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Site": "same-origin",
             "Origin": "https://ai.wo.cn",
-            "Authorization": override_token or self.sec_token,
+            "Authorization": override_token or getattr(self, 'sec_wx_token', '') or self.sec_token,
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             "User-Agent": ua_mobile if use_mobile else ua_pc,
@@ -3067,7 +3937,8 @@ class UserService:
             "ticket": unquote(self.sec_ticket),
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 unicom{version:iphone_c@12.0301};ltst;OSVersion/16.6",
             "partnersid": "1702",
-            "clienttype": "uasp_unicom_applet",
+            "clienttype": "wxMini",
+            "pageid": "s768585605959178240",
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             "Origin": "https://m.jf.10010.com",
@@ -3077,6 +3948,8 @@ class UserService:
         }
         if hasattr(self, 'sec_jeaId') and self.sec_jeaId:
             headers["Cookie"] = f"_jea_id={self.sec_jeaId};"
+        if getattr(self, 'sec_jf_request_id', ''):
+            headers['jfRequestId'] = self.sec_jf_request_id
         if with_signature:
             headers.update(self.build_signature_headers_sec())
         return headers
@@ -3145,12 +4018,13 @@ class UserService:
             self.sec_ticket1 = ""
             self.sec_token = ""
             self.sec_ticket = ""
-            self.getTicketByNative_sec()
-            if not getattr(self, 'sec_ticket1', None):
-                return False
-            self.getAuthToken_sec()
-            if not getattr(self, 'sec_token', None):
-                return False
+            if not getattr(self, 'sec_wx_token', ''):
+                self.getTicketByNative_sec()
+                if not getattr(self, 'sec_ticket1', None):
+                    return False
+                self.getAuthToken_sec()
+                if not getattr(self, 'sec_token', None):
+                    return False
             self.getTicketForJF_sec()
             if not getattr(self, 'sec_ticket', None):
                 return False
@@ -3245,6 +4119,7 @@ class UserService:
             headers = self._sec_jf_headers(with_signature=True)
             response = self.session.post(url, json={"taskCode": taskCode}, headers=headers, timeout=10)
             self.update_sec_jea_id(response)
+            self.sec_h5_jump(taskName)
             action_map = {
                 "添加黑名单": self.addToBlacklist_sec,
                 "号码标记": self.markPhoneNumber_sec,
@@ -3294,6 +4169,8 @@ class UserService:
             for task in task_list:
                 task_name = task.get("taskName", "")
                 task_code = task.get("taskCode", "")
+                if '签到' not in task_name:
+                    continue
                 finish_count, need_count, finish_text = self.sec_parse_task(task)
                 self.log(f"{task_name}：{finish_count}/{need_count} - {finish_text}")
                 if not task_code or need_count <= 0:
@@ -3328,7 +4205,11 @@ class UserService:
                         latest_task = self.sec_refresh_task_snapshot(task_code, task_name, retries=3, delay=2)
                         if latest_task:
                             finish_count, need_count, finish_text = self.sec_parse_task(latest_task)
-                        self.log(f"第 {i + 1} 次执行{task_name}任务完成")
+                        if not latest_task or (finish_text != "待领取" and finish_count < need_count):
+                            self.log(f"{task_name}：已提交操作，服务端进度仍为 {finish_count}/{need_count}")
+                            self.sec_track_pending_claim(task_code, task_name)
+                            break
+                        self.log(f"第 {i + 1} 次执行{task_name}已确认完成")
                         receive_state = self.receivePoints_sec(task_code, task_name)
                         if receive_state == "pending":
                             self.sec_track_pending_claim(task_code, task_name)
@@ -3423,10 +4304,12 @@ class UserService:
             self.log("安全管家: 缺少 ecs_token，跳过")
             return
         try:
-            self.getTicketByNative_sec()
-            if not getattr(self, 'sec_ticket1', None): return
-            self.getAuthToken_sec()
-            if not getattr(self, 'sec_token', None): return
+            self.sec_wx_login()
+            if not getattr(self, 'sec_wx_token', ''):
+                self.getTicketByNative_sec()
+                if not getattr(self, 'sec_ticket1', None): return
+                self.getAuthToken_sec()
+                if not getattr(self, 'sec_token', None): return
             self.getTicketForJF_sec()
             if not getattr(self, 'sec_ticket', None): return
             self.sec_oldJFPoints = None
@@ -3434,6 +4317,7 @@ class UserService:
             if is_query_only:
                 self.log("联通助理积分：[查询模式] 跳过任务执行")
                 return
+            self.sec_treasure_task()
             self.get_secret_key_sec()
             self.executeAllTasks_sec()
             self.log("等待积分到账，等待一会...")
@@ -3446,57 +4330,48 @@ class UserService:
     def aiting_query_integral(self):
         url = "https://m.jf.10010.com/jf-external-application/jftask/userInfo"
         response = self.session.post(url, json={}, headers=self.aiting_jf_headers())
-        self.update_aiting_jea_id(response)
         res = response.json()
         if res.get('code') == '0000':
             data = res.get('data', {})
             self.log(f"爱听任务: 积分概览 - 今日已赚 {data.get('todayEarnScore')}, 当前余额 {data.get('availableScore')}", notify=True)
+            return data
+        self.log(f"爱听任务: 积分查询失败 - {response_summary(res)}")
+        return None
+
+    def aiting_referer(self):
+        return getattr(self, 'aiting_well_url', '') or (
+            f"https://m.jf.10010.com/ts-mobile/well/{self.aiting_pageid}"
+            f"?partnersId={getattr(self, 'aiting_partners_id', '1564')}&type=02&ticket={self.aiting_biz_ticket}"
+        )
 
     def aiting_jf_headers(self, with_signature=False):
         headers = {
             'ticket': unquote(self.aiting_biz_ticket),
             'pageid': getattr(self, 'aiting_pageid', 's789081246969976832'),
-            'clienttype': 'aiting_ios',
-            'partnersid': '1706',
+            'clienttype': getattr(self, 'aiting_client_type', 'aiting_ios'),
+            'partnersid': getattr(self, 'aiting_partners_id', '1564'),
             'content-type': 'application/json;charset=UTF-8',
-            'User-Agent': 'Mozilla/5.0 (Linux; Android 12; Redmi K30 Pro Build/SKQ1.220303.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/92.0.4515.159 Mobile Safari/537.36 WoReaderApp/Android',
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 unicom{version:iphone_c@13.0200};ltst;OSVersion/16.6',
             'Origin': 'https://m.jf.10010.com',
             'Host': 'm.jf.10010.com',
         }
-        jea_id = getattr(self, 'aiting_jeaId', '')
-        if jea_id:
-            headers['Cookie'] = f"_jea_id={jea_id};"
         if with_signature:
-            headers.update(self.build_signature_headers_aiting())
+            signature = self.build_signature_headers_aiting()
+            if not signature:
+                return None
+            headers.update(signature)
+            headers['Referer'] = self.aiting_referer()
         return headers
-
-    def update_aiting_jea_id(self, response=None):
-        jea_id = ''
-        if response is not None:
-            cookie = response.headers.get('Set-Cookie', '')
-            match = re.search(r'_jea_id=([^;]+)', cookie)
-            if match:
-                jea_id = match.group(1)
-        if not jea_id:
-            for cookie_item in self.session.cookies:
-                if cookie_item.name == '_jea_id':
-                    jea_id = cookie_item.value
-                    break
-        if jea_id:
-            self.aiting_jeaId = jea_id
-        return jea_id
 
     def get_secret_key_aiting(self):
         if getattr(self, 'aiting_secretKey', None):
             return self.aiting_secretKey
         try:
-            self.update_aiting_jea_id()
             res = self.session.get(
                 "https://m.jf.10010.com/jf-external-application/jftask/getSecretKey",
                 headers=self.aiting_jf_headers(),
                 timeout=10,
             )
-            self.update_aiting_jea_id(res)
             data = res.json()
             secret = data.get('data', {}).get('secretKey')
             if data.get('code') == '0000' and secret:
@@ -3529,7 +4404,7 @@ class UserService:
         try:
             self.session.head("https://wocare.unisk.cn", timeout=3)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            self.log("联通祝福: [提示] 沃关怀(wocare.unisk.cn)活动域名已物理下线或当前网络不可达，已自动跳过此模块")
+            self.log("联通祝福: 沃关怀请求超时或连接失败，本轮跳过")
             UserService.wocare_available = False
             return
         except Exception:
@@ -3774,8 +4649,13 @@ class UserService:
         if not res: return
         data = res.json()
         if data.get('code') == '0000':
-            prize = data.get('data', {}).get('prizeName', '未知奖品')
-            self.log(f"天天领现金: 抽奖成功: {prize}", notify=True)
+            result = data.get('data') or {}
+            code = result.get('returnCode')
+            if code is not None and str(code) not in ('0', '0000'):
+                self.log(f"天天领现金: 抽奖未完成[{code}]: {result.get('returnMsg') or '业务失败'}")
+                return
+            prize = result.get('prizeName')
+            self.log(f"天天领现金: {('抽奖成功: ' + prize) if prize else '请求已处理，未返回奖品'}", notify=True)
         else:
             self.log(f"天天领现金: 抽奖失败: {data.get('msg')}")
 
@@ -3790,6 +4670,10 @@ class UserService:
         data = res.json()
         if data.get('code') == '0000':
             d = data.get('data', {})
+            code = d.get('returnCode')
+            if code is not None and str(code) not in ('0', '0000'):
+                self.log(f"天天领现金: 查询余额未完成[{code}]: {d.get('returnMsg') or '业务失败'}")
+                return
             amount_raw = int(d.get('availableAmount', '0'))
             amount_yuan = f"{amount_raw / 100:.2f}"
             msg = f"天天领现金: 可用立减金: {amount_yuan}元"
@@ -3828,7 +4712,13 @@ class UserService:
         if not res:
             return {}
         try:
-            return res.json()
+            result = res.json()
+            for value in (result, result.get('data')):
+                if isinstance(value, dict):
+                    level = value.get('chargeLevel')
+                    if isinstance(level, dict) and isinstance(level.get('carbonNum'), (int, float)):
+                        self.ttxc_carbon = max(0, level['carbonNum'])
+            return result
         except Exception:
             return {}
 
@@ -3900,6 +4790,8 @@ class UserService:
         self.ttxc_user_id = user.get("userId", "")
         self.ttxc_token = data.get("token", "")
         self.ttxc_charge_level = user.get("chargeLevel") or {}
+        self.ttxc_carbon = max(0, safe_int(self.ttxc_charge_level.get('carbonNum')))
+        self.ttxc_seed_bag = None
         self.ttxc_newbie_list = user.get("newbieList")
         self.ttxc_nick_name = user.get("nickName") or ""
         if not self.ttxc_user_id or not self.ttxc_token:
@@ -4157,7 +5049,11 @@ class UserService:
         self.ttxc_claim_ready_tasks(tasks, claimed)
 
     def ttxc_get_lands(self):
-        land = safe_int(getattr(self, "ttxc_charge_level", {}).get("land"), 4)
+        level = getattr(self, 'ttxc_charge_level', {})
+        land = safe_int(os.getenv('ltncLand')) or safe_int(level.get('land'))
+        if land <= 0:
+            rank = safe_int(level.get('level'), 1)
+            land = 6 if rank >= 15 else 5 if rank >= 10 else 4
         data = self.ttxc_post("/plant/v1/user", {"land": land})
         if data.get("code") != 0:
             self.log(f"通通乡村: 获取土地失败[{data.get('code')}]: {data.get('msg', '')}")
@@ -4173,9 +5069,30 @@ class UserService:
         plant_id = plant_id or self.ttxc_get_plant_id()
         if not plant_id or not land_index:
             return None
-        self.ttxc_post("/client/v1/plant/buy", {"plantId": plant_id, "gameCfgId": ""})
+        if getattr(self, 'ttxc_seed_bag', None) is None:
+            bag = self.ttxc_post('/user/v1/items')
+            if bag.get('code') != 0 or not isinstance(bag.get('data'), list):
+                self.log('通通乡村: 种子背包查询失败，暂停购种')
+                return None
+            self.ttxc_seed_bag = {item.get('itemId'): max(0, safe_int(item.get('count')))
+                                  for item in bag['data'] if item.get('itemId')}
+        seeds = self.ttxc_seed_bag.get(plant_id, 0)
+        if seeds <= 0:
+            carbon = getattr(self, 'ttxc_carbon', 0)
+            if carbon < 150:
+                self.log(f'通通乡村: 碳值{carbon}g，不足种子100g及一次充能50g，停止购种')
+                return None
+            bought = self.ttxc_post('/client/v1/plant/buy', {'plantId': plant_id, 'gameCfgId': ''})
+            if bought.get('code') != 0:
+                self.log('通通乡村: 购种失败 ' + str(bought.get('msg', '')))
+                return None
+            if not isinstance(bought.get('chargeLevel'), dict) and not isinstance((bought.get('data') or {}).get('chargeLevel'), dict):
+                self.ttxc_carbon = max(0, carbon - 100)
+            seeds = max(1, safe_int((bought.get('data') or {}).get('now'), 1))
+            self.ttxc_seed_bag[plant_id] = seeds
         data = self.ttxc_post("/plant/v1/planting", {"landIndex": land_index, "plantId": plant_id})
         if data.get("code") == 0:
+            self.ttxc_seed_bag[plant_id] = max(0, seeds - 1)
             self.log(f"通通乡村: 已在地块{land_index}种植作物")
             return {"landIndex": land_index, "status": 3, "plant": {"plantId": plant_id}}
         self.log(f"通通乡村: 地块{land_index}种植失败[{data.get('code')}]: {data.get('msg', '')}")
@@ -4190,6 +5107,8 @@ class UserService:
         if not plant_id:
             return active
         for land in empty:
+            if needed is not None and len(active) >= needed:
+                break
             planted = self.ttxc_plant_land(land.get("landIndex"), plant_id)
             if planted:
                 active.append(planted)
@@ -4203,8 +5122,14 @@ class UserService:
         land_index = land.get("landIndex")
         if not plant_id or not land_index:
             return False
+        carbon = getattr(self, 'ttxc_carbon', 0)
+        if mock is None and carbon < 50:
+            self.log(f'通通乡村: 碳值{carbon}g不足一次充能，停止')
+            return None
         data = self.ttxc_post("/plant/v1/charge", {"landIndex": land_index, "plantId": plant_id, "mock": mock})
         if data.get("code") == 0:
+            if mock is None and not isinstance(data.get('chargeLevel'), dict) and not isinstance((data.get('data') or {}).get('chargeLevel'), dict):
+                self.ttxc_carbon = max(0, carbon - 50)
             self.log(f"通通乡村: 地块{land_index}充能成功")
             result = data.get("data") or {}
             if result and not result.get("plant"):
@@ -4297,18 +5222,49 @@ class UserService:
         for land in active:
             self.ttxc_grow_land_to_harvest(land)
 
+    def ttxc_energy_farm(self):
+        self.log('通通乡村: 能量换金币模式')
+        for _ in range(200):
+            lands = self.ttxc_get_lands()
+            if not lands:
+                return
+            harvested = False
+            for land in lands:
+                if land.get('status') == 2:
+                    harvested = self.ttxc_harvest_land(land) or harvested
+            if harvested:
+                lands = self.ttxc_get_lands()
+            active = self.ttxc_ensure_planted_lands(lands)
+            progressed = False
+            for land in active:
+                if land.get('status') != 3:
+                    continue
+                result = self.ttxc_charge_land(land)
+                if result:
+                    progressed = True
+                time.sleep(1)
+            if not progressed:
+                self.log('通通乡村: 本轮无成功充能，结束能量换金币')
+                return
+
     def ttxc_task(self, is_query_only=False):
         self.log("==== 通通乡村 ====")
         try:
             if not self.ttxc_login(update_nick=not is_query_only):
                 return
             claimed = set()
-            if not is_query_only:
+            mode = os.getenv('ltnc', '2').strip()
+            if mode not in ('0', '1', '2'):
+                mode = '2'
+            if not is_query_only and mode == '2':
                 if not self.ttxc_newbie_done():
                     self.ttxc_prepare_newbie_energy(claimed)
                 if not self.ttxc_newbie_done() and not self.ttxc_newbie_task():
                     return
             self.ttxc_sign(is_query_only=is_query_only)
+            if not is_query_only and mode == '1':
+                self.ttxc_energy_farm()
+                return
             tasks = self.ttxc_get_tasks()
             if is_query_only:
                 todo = sum(1 for t in tasks if t.get("taskStatus") == "UNDO")
@@ -4318,7 +5274,10 @@ class UserService:
             self.ttxc_claim_ready_tasks(tasks, claimed)
             self.ttxc_do_jump_tasks(tasks)
             self.ttxc_do_garbage_task(tasks)
-            self.ttxc_farm_tasks(tasks)
+            if mode == '2':
+                self.ttxc_farm_tasks(tasks)
+            else:
+                self.log('通通乡村: ltnc=0，仅做任务攒能量')
             tasks = self.ttxc_get_tasks()
             self.ttxc_claim_ready_tasks(tasks, claimed)
         except Exception as e:
@@ -4335,282 +5294,158 @@ class UserService:
         hex_str = ciphertext.hex()
         return base64.b64encode(hex_str.encode('utf-8')).decode('utf-8')
 
-    def aiting_aes_encrypt(self, data, key, iv):
-        key_bytes = key.encode('utf-8')
-        iv_bytes = iv.encode('utf-8')
-        text = json.dumps(data, separators=(',', ':')) if isinstance(data, (dict, list)) else str(data)
-        padded_data = pad(text.encode('utf-8'), 16)
-        cipher = AES.new(key_bytes, AES.MODE_CBC, iv_bytes)
-        ciphertext = cipher.encrypt(padded_data)
-        hex_str = ciphertext.hex().upper()
-        return base64.b64encode(hex_str.encode('utf-8')).decode('utf-8')
 
     def aiting_md5(self, text):
         return hashlib.md5(text.encode('utf-8')).hexdigest()
 
-    def aiting_generate_sign(self, params, key):
-        sorted_keys = sorted(params.keys())
-        sign_str = '&'.join([f"{k}={params[k]}" for k in sorted_keys])
-        final_str = f"{sign_str}&key={key}"
-        return self.aiting_md5(final_str)
 
-    def aiting_timestamp(self):
-        return str(int(time.time() * 1000))
 
     def aiting_nonce(self):
-        return str(random.randint(100000, 999999))
+        return ''.join(random.choices(string.ascii_letters + string.digits, k=13))
 
-    def aiting_generate_woid(self, imei):
-        random6 = ''.join(random.choices(string.ascii_letters + string.digits, k=6))
-        imei8 = imei[:8] if len(imei) >= 8 else imei.ljust(8, '0')
-        random4 = ''.join(random.choices(string.ascii_letters + string.digits, k=4))
-        random2 = ''.join(random.choices(string.ascii_letters + string.digits, k=2))
-        return f"WOA{random6}{imei8}LOT{random4}LV{random2}"
 
-    def aiting_calculate_clientconfirm(self, userid, imei):
-        plaintext = f"android{userid}{imei}"
-        return self.aiting_aes_encrypt(plaintext, AITING_AES_KEY, AITING_AES_IV)
 
-    def aiting_calculate_passcode(self, timestamp, phone):
-        return self.aiting_md5(timestamp + phone + AITING_CLIENT_KEY)
 
-    def aiting_build_statisticsinfo(self, userid, useraccount, imei, clientconfirm):
-        params = {
-            'channelid': '28015001',
-            'sid': ''.join(random.choices(string.ascii_letters + string.digits + "_-", k=20)),
-            'eid': ''.join(random.choices(string.ascii_letters + string.digits + "_", k=20)),
-            'osversion': 'Android12',
-            'clientallid': '000000100000000000058.0.2.1225',
-            'display': '2400_1080',
-            'ip': '192.168.3.24',
-            'nettypename': 'wifi',
-            'version': '802',
-            'versionname': '8.0.2',
-            'terminalName': 'Redmi',
-            'terminalType': 'Redmi_K30_Pro',
-            'udid': 'null',
-            'woid': self.aiting_generate_woid(imei),
-            'useraccount': useraccount,
-            'userid': userid,
-            'clientconfirm': clientconfirm
-        }
-        return '&'.join([f"{k}={params[k]}" for k in params])
 
-    def generate_random_imei(self):
-        tac = ''.join([str(random.randint(0, 9)) for _ in range(8)])
-        snr = ''.join([str(random.randint(0, 9)) for _ in range(6)])
-        imei_raw = tac + snr
-        digits = [int(d) for d in imei_raw]
-        for i in range(len(digits) - 1, -1, -2):
-            digits[i] *= 2
-            if digits[i] > 9: digits[i] -= 9
-        total = sum(digits)
-        check_digit = (10 - (total % 10)) % 10
-        return imei_raw + str(check_digit)
 
     def aiting_woread_login(self, phone):
-        access_token = "ODZERTZCMjA1NTg1MTFFNDNFMThDRDYw"
-        token_enc = ""
-        if self.token_online:
-             token_enc = self.aiting_get_aes(self.token_online, WOREAD_KEY)
-        else:
-             self.log("阅读专区: 未找到 token_online，尝试仅使用手机号登录")
         phone_enc = self.aiting_get_aes(phone, WOREAD_KEY)
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        if token_enc:
-            inner_data = {
-                "tokenOnline": token_enc,
-                "phone": phone_enc,
-                "timestamp": timestamp
-            }
-        else:
-            inner_data = {
-                "phone": phone_enc,
-                "timestamp": timestamp
-            }
+        inner_data = {"phone": phone_enc, "timestamp": timestamp}
         sign_result = self.aiting_get_aes(inner_data, WOREAD_KEY)
         url = "https://10010.woread.com.cn/ng_woread_service/rest/account/login"
         body = {"sign": sign_result}
         headers = {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 11; Redmi Note 10 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/92.0.4515.159 Mobile Safari/537.36",
-            "accesstoken": access_token,
+            "User-Agent": "lian tong ai ting/8.0.3 (iPhone; iOS 16.6; Scale/3.00)",
+            "accesstoken": "",
             "Content-Type": "application/json;charset=UTF-8",
             "Origin": "https://10010.woread.com.cn"
         }
-        res = self.session.post(url, json=body, headers=headers).json()
+        res = self.session.post(url, json=body, headers=headers, timeout=15).json()
         if res.get("code") == "0000":
+            self.aiting_read_userinfo = res.get("data") or {}
             return res.get("data", {}).get("token")
         self.log(f"爱听登录: 沃阅读登录失败 - {response_summary(res)}")
         return None
 
-    def aiting_get_jwt_token(self, statisticsinfo):
-        timestamp = self.aiting_timestamp()
-        sign_params = {
-            'clientSource': '3',
-            'clientId': 'android',
-            'source': '3',
-            'timestamp': timestamp
-        }
-        sign_val = self.aiting_generate_sign(sign_params, AITING_SIGN_KEY_APPKEY)
-        client_id_const = "395DEDE9C1D6FE11B7C9C0D82B353E74"
-        client_id_b64 = base64.b64encode(client_id_const.encode('utf-8')).decode('utf-8')
-        body = {
-            'clientSource': '3',
-            'clientId': client_id_b64,
-            'source': '3',
-            'timestamp': timestamp,
-            'sign': sign_val
-        }
-        url = f"{AITING_BASE_URL}/oauth/client/appkey"
-        headers = {
-            'Skip-Authorization-Check': 'true',
-            'statisticsinfo': statisticsinfo,
-            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; Redmi K30 Pro Build/SKQ1.220303.001)"
-        }
-        try:
-            res = self.session.post(url, json=body, headers=headers).json()
-            if res.get("code") == "0000" and res.get("key"):
-                return res.get("key")
-            self.log(f"爱听登录: 获取JWT失败 - {response_summary(res)}")
-        except Exception as e:
-            self.log(f"爱听登录: 获取JWT异常: {e}")
-        return None
 
-    def aiting_api_login(self, phone, useraccount, jwt_token, statisticsinfo):
-        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        passcode = self.aiting_calculate_passcode(timestamp, phone)
-        query_params_list = [
-            'networktype=3', 'ua=Redmi+K30+Pro', 'isencode=false',
-            'clientversion=8.0.2', 'versionname=Android_1_1080x2356',
-            'channelid=28015001', 'userlabelisencode=0', 'validatecode=', 'sid=',
-            f"timestamp={timestamp}", f"passcode={passcode}"
-        ]
-        query_str = '&'.join(query_params_list)
-        final_account = useraccount
-        url = f"{AITING_BASE_URL}/mainrest/rest/read/user/ulogin/3/{final_account}/1/1/0?{query_str}"
-        req_time = self.aiting_timestamp()
-        nonce = self.aiting_nonce()
-        sign_params = {
-            'jwt': jwt_token,
-            'nonestr': nonce,
-            'osversion': 'Android12',
-            'terminalName': 'Redmi',
-            'timestamp': req_time
-        }
-        sorted_keys = sorted(sign_params.keys())
-        sign_str = '&'.join([f"{k}={sign_params[k]}" for k in sorted_keys])
-        requertid = self.aiting_md5(f"{sign_str}&key={AITING_SIGN_KEY_REQUERTID}")
-        headers = {
-            'statisticsinfo': statisticsinfo,
-            'requerttime': req_time,
-            'nonestr': nonce,
-            'requertid': requertid,
-            'AuthorizationClient': f"Bearer {jwt_token}",
-            'User-Agent': 'okhttp/4.9.0'
-        }
-        try:
-            res = self.session.get(url, headers=headers).json()
-            if res.get("code") == "0000" and res.get("message"):
-                msg = res.get("message")
-                token = msg.get("token")
-                userid = msg.get("userid")
-                if msg.get("accountinfo"):
-                    token = msg.get("accountinfo", {}).get("token") or token
-                    userid = msg.get("accountinfo", {}).get("userid") or userid
-                return {"token": token, "userid": userid}
-            self.log(f"爱听登录: 业务API登录失败 - {response_summary(res)}")
-        except Exception as e:
-            self.log(f"爱听登录: 业务API异常: {e}")
-        return None
 
     def aiting_login_flow(self):
         self.log("爱听任务: 正在执行登录流程...")
+        self.aiting_track_uuid = str(uuid.uuid4())
+        self.aiting_seed_cookies()
         woread_token = self.aiting_woread_login(self.mobile)
         if not woread_token: return False
         self.aiting_woread_token = woread_token
-        imei = self.generate_random_imei()
-        userid = self.mobile
-        useraccount = self.mobile
-        clientconfirm = self.aiting_calculate_clientconfirm(userid, imei)
-        statisticsinfo = self.aiting_build_statisticsinfo(userid, useraccount, imei, clientconfirm)
-        self.aiting_statisticsinfo = statisticsinfo
-        jwt = self.aiting_get_jwt_token(statisticsinfo)
-        if not jwt: return False
-        self.aiting_jwt = jwt
-        login_data = self.aiting_api_login(self.mobile, useraccount, jwt, statisticsinfo)
-        if not login_data: return False
-        self.aiting_biz_token = login_data.get('token')
-        self.aiting_base_userid = login_data.get('userid') or self.mobile
-        self.log("爱听任务: 登录成功，Token已获取")
-        biz_ticket = self.aiting_get_ticket()
-        if biz_ticket:
-            self.aiting_biz_ticket = biz_ticket
-            return True
+        self.aiting_base_userid = self.aiting_read_userinfo.get('userid')
+        if not self.aiting_base_userid:
+            return False
+        stamp = str(int(time.time() * 1000))
+        appkey = self.session.post('https://pcc.woread.com.cn/oauth/client/appkey', json={
+            'clientSource': 37, 'clientId': 'YTA4MDk4M2EzZjM0YWNmZTIzNDFlY2ViYjg2NDQwMTE=',
+            'source': 37, 'timestamp': stamp,
+            'sign': self.aiting_md5(f'clientId=ios&clientSource=37&source=37&timestamp={stamp}&key=7ZxQ9rT3wE5sB2dF'),
+        }, headers={'User-Agent': 'lian tong ai ting/8.0.3 (iPhone; iOS 16.6; Scale/3.00)',
+                    'Content-Type': 'application/json', 'Accept-Language': 'zh-Hans-HK;q=1'}, timeout=15).json()
+        if appkey.get('code') != '0000' or not appkey.get('key'):
+            self.log('爱听登录: appkey 获取失败 ' + response_summary(appkey))
+            return False
+        self.aiting_jwt = appkey['key']
+        ticket_response = self.aiting_pcc_request('getInfoTicket')
+        if ticket_response.get('code') != '0000' or not isinstance(ticket_response.get('message'), str):
+            self.log('爱听登录: getInfoTicket 失败 ' + response_summary(ticket_response))
+            return False
+        parsed = urlparse(ticket_response['message'])
+        params = parse_qs(parsed.query)
+        self.aiting_biz_ticket = params.get('ticket', [''])[0]
+        self.aiting_distribute_id = params.get('distributeId', [''])[0]
+        self.aiting_pageid = next((part for part in parsed.path.split('/') if re.fullmatch(r's\d+', part)), '')
+        self.aiting_partners_id = (params.get('partnersId') or params.get('partnersid') or ['1564'])[0]
+        self.aiting_client_type = 'aiting_ios'
+        self.aiting_well_url = ticket_response['message']
+        self.aiting_secretKey = None
+        if not all((self.aiting_biz_ticket, self.aiting_pageid)):
+            self.log('爱听登录: 积分入口参数不完整')
+            return False
+        self.aiting_h5_ticket()
+        self.log('爱听任务: 新版积分入口登录成功')
+        return True
+
+    def aiting_seed_cookies(self):
+        city = next((item for item in self.city_info if isinstance(item, dict)), {})
+        self.aiting_pro_code = str(city.get('proCode') or '036')
+        self.aiting_city_code = str(city.get('cityCode') or '')
+        location = (f'{self.aiting_pro_code}|{self.aiting_city_code}|90063345|-99'
+                    if self.aiting_city_code else self.aiting_pro_code)
+        cookies = {
+            'PvSessionId': datetime.now().strftime('%Y%m%d%H%M%S') + self.aiting_track_uuid.upper(),
+            'devicedId': self.aiting_track_uuid.upper(), 'c_mobile': self.mobile, 'u_account': self.mobile,
+            'c_version': 'iphone_c@13.0200', 'city': location, 'ecs_token': self.ecs_token,
+            't3_token': getattr(self, 't3_token', ''), 'login_type': '01', 'channel': 'GGPD', 'random_login': '0',
+        }
+        for name, value in cookies.items():
+            if value:
+                self.session.cookies.set(name, str(value), domain='.10010.com')
+
+    def aiting_h5_ticket(self):
+        target = (f'https://m.jf.10010.com/ts-mobile/well/{self.aiting_pageid}'
+                  f'?partnersId={self.aiting_partners_id}&clientType=jfshop1')
+        headers = {'User-Agent': self.aiting_jf_headers()['User-Agent'],
+                   'Referer': 'https://img.client.10010.com/',
+                   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'}
+        try:
+            response = self.session.get(
+                'https://m.client.10010.com/mobileService/openPlatform/openPlatLineNew.htm',
+                params={'to_url': target}, headers=headers, allow_redirects=False, timeout=15,
+            )
+            location = response.headers.get('Location', '')
+            ticket = parse_qs(urlparse(location).query).get('ticket', [''])[0]
+            if ticket:
+                self.session.get(location, headers=headers, timeout=15)
+                self.aiting_biz_ticket = ticket
+                self.aiting_well_url = location
+                self.aiting_client_type = 'jfshop1'
+                self.log('爱听任务: H5积分会话已建立')
+                return True
+        except Exception as e:
+            self.log(f'爱听任务: H5换票异常 {type(e).__name__}')
+        self.log('爱听任务: H5换票失败，使用PCC票据和对应客户端')
         return False
 
-    def aiting_get_ticket(self):
-        url = f"{AITING_BASE_URL}/activity/rest/unicom/points/getInfoTicket"
-        timestamp = self.aiting_timestamp()
-        sign_params = {
-            "token": self.aiting_biz_token,
-            "timestamp": timestamp,
-            "userid": self.aiting_base_userid
-        }
-        sign_val = self.aiting_generate_sign(sign_params, AITING_SIGN_KEY_API)
-        body = {
-            "sign": sign_val,
-            "timestamp": timestamp,
-            "token": self.aiting_biz_token,
-            "userid": self.aiting_base_userid
-        }
+    def aiting_pcc_request(self, action, task_type=None):
+        stamp = str(int(time.time() * 1000))
+        userid, token = self.aiting_base_userid, self.aiting_woread_token
+        extra = f'&type={task_type}' if task_type is not None else ''
+        sign = self.aiting_md5(f'source=37&timestamp={stamp}&token={token}{extra}&userid={userid}&key=woread!@#qwe1234')
+        payload = {'sign': sign, 'userid': userid, 'source': 37, 'timestamp': stamp, 'token': token}
+        if task_type is not None:
+            payload['type'] = task_type
+        rid = str(uuid.uuid4()).upper()
+        plain = f'ios{userid}{rid}'.encode()
+        cipher = AES.new(bytes(16), AES.MODE_CBC, b'16-Bytes--String')
+        cc = base64.b64encode(cipher.encrypt(pad(plain, AES.block_size)).hex().encode()).decode()
+        statistics = (f'channelid=28020001&uuid={rid}&osversion=iOS16.6&clientallid=000000100000000000288.0.3'
+                      f'&userid={userid}&version=000000100000000000288.0.3&versionname=8.0.3'
+                      f'&useraccount=5@MZTw@0COqE79S4hItn&terminalName=apple|iPhone15,2&nettypename=wifi'
+                      f'&ip=192.168.1.1&ueid={rid}&clientconfirm={cc}')
         nonce = self.aiting_nonce()
-        head_sign_params = {
-            'jwt': self.aiting_jwt,
-            'nonestr': nonce,
-            'osversion': 'Android12',
-            'terminalName': 'Redmi',
-            'timestamp': timestamp
-        }
-        sorted_keys = sorted(head_sign_params.keys())
-        sign_str = '&'.join([f"{k}={head_sign_params[k]}" for k in sorted_keys])
-        final_sign_str = f"{sign_str}&key={AITING_SIGN_KEY_REQUERTID}"
-        requertid = self.aiting_md5(final_sign_str)
-        headers = {
-            "AuthorizationClient": f"Bearer {self.aiting_jwt}",
-            "statisticsinfo": self.aiting_statisticsinfo,
-            "requerttime": timestamp,
-            "nonestr": nonce,
-            "requertid": requertid
-        }
-        try:
-            res = self.session.post(url, json=body, headers=headers).json()
-            if res.get("code") == "0000":
-                msg = res.get("message", "")
-                if "ticket=" in msg:
-                    parsed = urlparse(msg)
-                    params = parse_qs(parsed.query)
-                    ticket = (params.get("ticket") or [""])[0]
-                    distribute_id = (params.get("distributeId") or [""])[0]
-                    pageid = (params.get("pageid") or params.get("pageID") or [""])[0]
-                    if not pageid:
-                        pageid = next((part for part in parsed.path.split("/") if part.startswith("s")), "")
-                    if ticket:
-                        self.aiting_distribute_id = distribute_id
-                        self.aiting_pageid = pageid or "s789081246969976832"
-                        return ticket
-                return msg
-            self.log(f"爱听登录: 获取Ticket失败 - {response_summary(res)}")
-        except Exception as e:
-            self.log(f"爱听登录: 获取Ticket异常: {e}")
-        return None
+        request_id = self.aiting_md5(f'jwt={self.aiting_jwt}&nonestr={nonce}&osversion=iOS16.6'
+                                    f'&terminalName=apple|iPhone15,2&timestamp={stamp}&key=46iCw24ewAZbNkK6')
+        headers = {'User-Agent': 'lian tong ai ting/8.0.3 (iPhone; iOS 16.6; Scale/3.00)',
+                   'Content-Type': 'application/json', 'Accept-Language': 'zh-Hans-HK;q=1',
+                   'AuthorizationClient': f'Bearer {self.aiting_jwt}', 'nonestr': nonce,
+                   'statisticsinfo': statistics, 'requerttime': stamp, 'requertid': request_id}
+        return self.session.post(f'https://pcc.woread.com.cn/activity/rest/unicom/points/{action}',
+                                 json=payload, headers=headers, timeout=15).json()
+
 
     def jf_get_task_detail(self, ticket):
         url = "https://m.jf.10010.com/jf-external-application/jftask/taskDetail"
-        headers = self.aiting_jf_headers()
-        headers['Referer'] = f"https://m.jf.10010.com/jf-external-application/index.html?ticket={ticket}&pageID=s789081246969976832"
+        headers = self.aiting_jf_headers(with_signature=True)
+        if not headers:
+            return []
         try:
             response = self.session.post(url, json={}, headers=headers)
-            self.update_aiting_jea_id(response)
         except Exception as e:
             self.log(f"爱听任务: 积分任务列表请求异常: {e}")
             return []
@@ -4622,17 +5457,22 @@ class UserService:
         except Exception:
             self.log(f"爱听任务: 积分任务列表响应非JSON (状态码{getattr(response, 'status_code', '未知')})")
             return []
-        return res.get("data", {}).get("taskDetail", {}).get("taskList", [])
+        if res.get('code') != '0000':
+            self.log(f"爱听任务: 积分任务列表失败 - {response_summary(res)}")
+            return []
+        return (res.get("data") or {}).get("taskDetail", {}).get("taskList", [])
 
     def jf_to_finish(self, ticket, task_code):
         url = "https://m.jf.10010.com/jf-external-application/jftask/toFinish"
+        headers = self.aiting_jf_headers(with_signature=True)
+        if not headers:
+            return False
         try:
             response = self.session.post(
                 url,
                 json={'taskCode': task_code},
-                headers=self.aiting_jf_headers(with_signature=True),
+                headers=headers,
             )
-            self.update_aiting_jea_id(response)
         except Exception as e:
             self.log(f"爱听任务: 积分任务提交异常: {e}")
             return False
@@ -4645,23 +5485,19 @@ class UserService:
             self.log(f"爱听任务: 积分任务提交响应非JSON (状态码{getattr(response, 'status_code', '未知')})")
             return False
         self.log(f"爱听任务: 积分任务提交 - {response_summary(res)}")
-        return isinstance(res, dict) and res.get('code') == "0000"
+        return isinstance(res, dict) and res.get('code') == "0000" and bool(res.get('data'))
 
     def jf_sign(self, ticket, task_code):
         url = "https://m.jf.10010.com/jf-external-application/uasptask/sign"
-        referer = (
-            f"https://m.jf.10010.com/ts-mobile/well/{getattr(self, 'aiting_pageid', 's789081246969976832')}"
-            f"?distributeId={getattr(self, 'aiting_distribute_id', '')}&partnersId=1706&clientType=aiting_ios&ticket={ticket}"
-        )
         headers = self.aiting_jf_headers(with_signature=True)
-        headers.update({"referer": referer, "origin": "https://m.jf.10010.com"})
+        if not headers:
+            return False
         try:
             response = self.session.post(
                 url,
                 json={'taskCode': task_code, 'remindEnabled': '1'},
                 headers=headers,
             )
-            self.update_aiting_jea_id(response)
         except Exception as e:
             self.log(f"爱听任务: 积分签到异常: {e}")
             return False
@@ -4684,7 +5520,6 @@ class UserService:
         url = "https://m.jf.10010.com/jf-external-application/jftask/popUp"
         try:
             response = self.session.post(url, json={}, headers=self.aiting_jf_headers())
-            self.update_aiting_jea_id(response)
         except Exception as e:
             self.log(f"爱听任务: 积分弹窗请求异常: {e}")
             return {}
@@ -4703,96 +5538,121 @@ class UserService:
                 self.log(f"爱听任务: 积分弹窗返回 - {res.get('desc') or response_summary(res)}")
         return res
 
-    def aiting_complete_task_api(self, type_val):
-        timestamp = self.aiting_timestamp()
-        nonce = self.aiting_nonce()
-        sign_params = {'jwt': self.aiting_jwt, 'nonestr': nonce, 'osversion': 'Android12', 'terminalName': 'Redmi', 'timestamp': timestamp}
-        sign_str = '&'.join([f"{k}={sign_params[k]}" for k in sorted(sign_params.keys())])
-        requertid = self.aiting_md5(f"{sign_str}&key={AITING_SIGN_KEY_REQUERTID}")
-        body_params = {'source': '3', 'timestamp': timestamp, 'token': self.aiting_woread_token, 'type': str(type_val), 'userid': self.aiting_base_userid}
-        body_str = '&'.join([f"{k}={body_params[k]}" for k in sorted(body_params.keys())])
-        sign = self.aiting_md5(f"{body_str}&key={AITING_SIGN_KEY_API}")
-        url = f"{AITING_BASE_URL}/activity/rest/unicom/points/completiontask"
-        payload = {**body_params, 'sign': sign}
-        headers = {
-            'AuthorizationClient': f"Bearer {self.aiting_jwt}",
-            'requerttime': timestamp,
-            'nonestr': nonce,
-            'requertid': requertid,
-            'statisticsinfo': self.aiting_statisticsinfo
-        }
-        self.session.post(url, json=payload, headers=headers)
+    def aiting_track_click(self, task_code, receive=False):
+        href = self.aiting_referer()
+        if receive:
+            stc = f'去领取_读听看4分钟_{task_code}气泡'
+            path = 'index-module_bubble__3ep8K1index-module_centerArea__3pH871y610zrzwew1mobileApp0well-main0app'
+        else:
+            stc = f'联通爱看-登录并读听看4分钟_{task_code}'
+            path = 'index-module_subBtn__1yRN30index-module_itemRight__2-GCb2index-module_item__3FeeP0index-module_wrap__2RO7g0index-module_box__3i61K1index-module_boxB__3Mdmj0fcjj'
+        params = {'domain': 'm.jf.10010.com', 'href': href, 'operation': 'click', 'nodename': 'DIV',
+                  'path': path, 'stc': stc, 't': str(int(time.time() * 1000)), 'uuid': self.aiting_track_uuid}
+        city = (f'{self.aiting_pro_code}|{self.aiting_city_code}'
+                if self.aiting_city_code else self.aiting_pro_code)
+        headers = {'User-Agent': self.aiting_jf_headers()['User-Agent'], 'Referer': href}
+        try:
+            self.session.get('https://m.jf.10010.com/jf-log/action',
+                             params=dict(params, localUrl='https://img.client.10010.com/',
+                                         citycode=city, jfuser=f'{self.mobile}|||10'), headers=headers, timeout=10)
+        except Exception as e:
+            self.log(f'爱听任务: 点击记录异常 {type(e).__name__}')
+        try:
+            self.session.post('https://m.jf.10010.com/jf-log/2.gif',
+                              params=dict(params, localUrl=href, jfuser='|'), headers=headers, timeout=10)
+        except Exception as e:
+            self.log(f'爱听任务: 点击像素记录异常 {type(e).__name__}')
 
-    def aiting_get_secretkey(self):
-        timestamp = self.aiting_timestamp()
-        nonce = self.aiting_nonce()
-        sign_params = {'jwt': self.aiting_jwt, 'nonestr': nonce, 'osversion': 'Android12', 'terminalName': 'Redmi', 'timestamp': timestamp}
-        sign_str = '&'.join([f"{k}={sign_params[k]}" for k in sorted(sign_params.keys())])
-        requertid = self.aiting_md5(f"{sign_str}&key={AITING_SIGN_KEY_REQUERTID}")
-        url = f"https://woread.com.cn/rest/read/statistics/getsecretkey/3/{self.aiting_base_userid}"
-        headers = {
-            'AuthorizationClient': f"Bearer {self.aiting_jwt}",
-            'requerttime': timestamp, 'nonestr': nonce, 'requertid': requertid,
-            'statisticsinfo': self.aiting_statisticsinfo, 'User-Agent': 'okhttp/4.9.0'
-        }
-        params = {'token': self.aiting_woread_token}
-        res = self.session.get(url, params=params, headers=headers).json()
-        if res.get("code") == "0000":
-            return res.get("message")
-        return None
+    def aiting_receive(self, task_code):
+        headers = self.aiting_jf_headers(with_signature=True)
+        if not headers:
+            return False
+        result = self.session.post('https://m.jf.10010.com/jf-external-application/jftask/receive',
+                                   json={'taskCode': task_code}, headers=headers, timeout=15).json()
+        if result.get('code') == '0000':
+            self.log(f"爱听任务: 领取积分 {(result.get('data') or {}).get('score') or '成功'}", notify=True)
+            return True
+        if '奖励类型为自动发放' in response_summary(result):
+            self.log('爱听任务: 奖励自动发放，以任务进度和积分回查为准')
+            return False
+        self.log(f'爱听任务: 领取积分失败 - {response_summary(result)}')
+        return False
 
-    def aiting_add_read_time(self, read_time_seconds):
-        secretkey = self.aiting_get_secretkey()
-        if not secretkey: return
-        timestamp = self.aiting_timestamp()
-        count_time_str = str(read_time_seconds * 1000)
-        book_id = "4524960"
-        data_obj = {
-            "userid": self.aiting_base_userid,
-            "counttime": count_time_str,
-            "timestamp": timestamp,
-            "secretkey": secretkey,
-            "cntindex": book_id,
-            "cnttype": 1,
-            "readtype": 1
-        }
-        encrypted = self.aiting_aes_encrypt(data_obj, ADDREADTIME_AES_KEY, AITING_AES_IV)
-        nonce = self.aiting_nonce()
-        sign_params = {'jwt': self.aiting_jwt, 'nonestr': nonce, 'osversion': 'Android12', 'terminalName': 'Redmi', 'timestamp': timestamp}
-        sign_str = '&'.join([f"{k}={sign_params[k]}" for k in sorted(sign_params.keys())])
-        requertid = self.aiting_md5(f"{sign_str}&key={AITING_SIGN_KEY_REQUERTID}")
-        url = f"https://woread.com.cn/rest/read/statistics/addreadtime/3/{encrypted}"
-        random_uuid = str(uuid.uuid4()).replace('-', '')
-        body = {
-            "channelid": "28015001", "creadertime": datetime.now().strftime("%y%m%d%H%M%S"),
-            "imei": self.generate_random_imei(),
-            "list": { "cntindex": book_id, "cnttype": 1, "readtime": count_time_str, "readtype": 1 },
-            "list1": [{ "cntindex": book_id, "cnttype": 1, "readtime": count_time_str, "readtype": 1 }],
-            "listentimes": count_time_str, "uuid": random_uuid
-        }
-        headers = {
-            'AuthorizationClient': f"Bearer {self.aiting_jwt}",
-            'requerttime': timestamp, 'nonestr': nonce, 'requertid': requertid,
-            'statisticsinfo': self.aiting_statisticsinfo, 'User-Agent': 'okhttp/4.9.0'
-        }
-        res = self.session.post(url, json=body, headers=headers)
-        if res.status_code == 200:
-             self.last_read_submission_time = time.time()
-             self.log(f"爱听任务: 阅读时长上报成功 ({read_time_seconds}s)")
+    def aiting_activate_reading(self):
+        stamp = str(int(time.time() * 1000))
+        signature = self.aiting_md5('100000027k1HcDL8RKvc' + stamp)
+        url = f'https://10010.woread.com.cn/ng_woread_service/rest/app/auth/10000002/{stamp}/{signature}'
+        headers = {'User-Agent': 'lian tong ai ting/8.0.3 (iPhone; iOS 16.6; Scale/3.00)',
+                   'Content-Type': 'application/json;charset=utf-8', 'accesstoken': ''}
+        response = self.session.post(url, headers=headers, timeout=15, json={
+            'sign': self.aiting_get_aes({'timestamp': datetime.now().strftime('%Y%m%d%H%M%S')}, '1234567890abcdef'),
+        }).json()
+        access_token = (response.get('data') or {}).get('accesstoken')
+        if response.get('code') == '0000' and access_token:
+            self.aiting_read_access_token = access_token
+            return True
+        self.log(f'爱听任务: 阅读激活失败 - {response_summary(response)}')
+        return False
 
-    def aiting_new_read_add(self):
-        timestamp = self.aiting_timestamp()
-        nonce = self.aiting_nonce()
-        sign_params = {'jwt': self.aiting_jwt, 'nonestr': nonce, 'osversion': 'Android12', 'terminalName': 'Redmi', 'timestamp': timestamp}
-        sign_str = '&'.join([f"{k}={sign_params[k]}" for k in sorted(sign_params.keys())])
-        requertid = self.aiting_md5(f"{sign_str}&key={AITING_SIGN_KEY_REQUERTID}")
-        url = f"https://woread.com.cn/rest/read/new/newreadadd/3/{self.aiting_base_userid}/{self.aiting_woread_token}"
-        params = {'isfreeLimt': '0', 'isgray': 'true'}
-        body = {"source": 3, "cntindex": "4524960", "chapterallindex": "100136247350", "readtype": 3}
+    def aiting_read_points(self, task_code='s806833237720745984', need=2):
+        user = getattr(self, "aiting_read_userinfo", {})
+        if not all(user.get(key) for key in ("userid", "token", "userindex", "verifycode")):
+            self.log("爱听任务: 缺少阅读登录上下文，跳过阅读上报")
+            return
         headers = {
-             'AuthorizationClient': f"Bearer {self.aiting_jwt}", 'requerttime': timestamp, 'nonestr': nonce, 'requertid': requertid, 'statisticsinfo': self.aiting_statisticsinfo, 'User-Agent': 'Redmi K30 Pro'
+            "Content-Type": "application/json;charset=UTF-8",
+            "User-Agent": "lian tong ai ting/8.0.3 (iPhone; iOS 16.6; Scale/3.00)",
         }
-        self.session.post(url, params=params, json=body, headers=headers)
+        base = "https://10010.woread.com.cn/ng_woread_service/rest"
+
+        def submit(path, payload):
+            payload.update({
+                "timestamp": datetime.now().strftime("%Y%m%d%H%M%S"),
+                "token": user["token"], "userId": user["userid"],
+                "userIndex": safe_int(user["userindex"]),
+                "userAccount": user.get("phone") or self.mobile,
+                "verifyCode": user["verifycode"],
+            })
+            return self.session.post(base + path, json={"sign": self.woread_encrypt(payload)}, headers=headers, timeout=20).json()
+
+        try:
+            if not self.aiting_activate_reading():
+                return
+            headers['accesstoken'] = self.aiting_read_access_token
+            opened = submit("/basics/newreadadd?cntindex=495589&catid=120697&chapterseno=7", {
+                "userid": user["userid"], "cntindex": 495589, "chapterallindex": 42332652,
+                "cnttype": 1, "cntname": "纯阳战神", "chaptertitle": "第7章 恶心的苍蝇小人", "readtype": 1,
+            })
+            self.log(f"爱听任务: 阅读记录 {response_summary(opened)}")
+            if opened.get('code') != '0000':
+                return
+            payload = {'readTime': 2, 'cntIndex': '495589', 'cntType': 1, 'catid': '119010',
+                       'pageIndex': '10843', 'cardid': '12540', 'cntindex': '495589', 'cnttype': '1',
+                       'chapterallindex': 42332652, 'chapterseno': 7, 'channelid': '18002061',
+                       'chapterid': '10495589007', 'readtype': 1, 'isend': '0'}
+            for index in range(need):
+                last_submission = getattr(self, 'aiting_last_read_submission_time', None)
+                wait = max(0, 121 - int(time.monotonic() - last_submission)) if last_submission is not None else 0
+                if wait:
+                    self.log(f'爱听任务: 等待{wait}秒后继续阅读')
+                    time.sleep(wait)
+                result = submit('/history/addReadTime', dict(payload))
+                self.aiting_last_read_submission_time = time.monotonic()
+                self.log(f'爱听任务: 阅读时长 {index + 1}/{need} ' + response_summary(result))
+                if result.get('code') != '0000':
+                    break
+                try:
+                    int((result.get('data') or {}).get('num'))
+                except (TypeError, ValueError):
+                    self.log('爱听任务: 阅读响应缺少累计档数，停止领取')
+                    break
+                time.sleep(random.uniform(1, 2))
+                self.jf_to_finish(self.aiting_biz_ticket, task_code)
+                self.aiting_track_click(task_code, receive=True)
+                self.aiting_receive(task_code)
+        except Exception as e:
+            self.log(f"爱听任务: 阅读上报异常 {type(e).__name__}")
+
 
     def aiting_task(self, is_query_only=False):
         self.log("==== 联通爱听 ====")
@@ -4804,7 +5664,15 @@ class UserService:
             self.aiting_query_integral()
         except: pass
         task_list = self.jf_get_task_detail(self.aiting_biz_ticket)
-        safe_tasks = [t for t in task_list if "邀请" not in t.get('taskName', '')]
+        safe_tasks = [t for t in task_list if str(t.get('taskType', '')) == '4'
+                      or '签到' in t.get('taskName', '')
+                      or t.get('taskCode') == 's806833237720745984'
+                      or t.get('taskName', '').strip() in ('登录并读听看4分钟', '[赚积分]联通爱看-登录并读听看4分钟',
+                                                          '联通爱看-登录并读听看4分钟（限时福利）')]
+        if not is_query_only and not any(t.get('taskCode') == 's806833237720745984' for t in safe_tasks):
+            safe_tasks.append({'taskCode': 's806833237720745984', 'taskName': '上游阅读积分',
+                               'taskType': '2', 'needCount': 2, 'finishCount': 0})
+            self.log('爱听任务: 上游阅读任务未列出，将单独核验激活状态')
         if safe_tasks:
             self.log(f"爱听任务: 提取到 {len(safe_tasks)} 个任务")
         done_list = [t for t in safe_tasks if int(t.get('finish') or 0) == 1]
@@ -4816,7 +5684,7 @@ class UserService:
                  printed_names.add(name)
         self.log(f"爱听任务: 执行前完成 {len(done_list)}/{len(safe_tasks)} 个任务")
         if not safe_tasks:
-            self.log("爱听任务: ✅ 所有任务已完成")
+            self.log("爱听任务: 未取得可执行的签到或阅读任务")
             if is_query_only:
                 self.log("爱听任务: [查询模式] 跳过任务执行...")
             return
@@ -4824,25 +5692,32 @@ class UserService:
         if is_query_only:
             self.log("爱听任务: [查询模式] 跳过任务执行...")
             return
+        seen_task_codes = set()
         for task in safe_tasks:
             task_code = task.get('taskCode')
-            if not task_code:
+            if not task_code or task_code in seen_task_codes:
+                continue
+            seen_task_codes.add(task_code)
+            finish_text = str(task.get('finishText') or '')
+            if any(word in finish_text for word in ('已领取', '已结束')):
                 continue
             task_type = str(task.get('taskType', ''))
             self.log(f"爱听任务: 执行[{task.get('taskName')}] 类型 {task_type or '未知'}")
             if task_type == '4' or "签到" in task.get('taskName', ''):
-                self.jf_sign(self.aiting_biz_ticket, task_code)
+                if '已完成' not in finish_text and safe_int(task.get('finish')) != 1:
+                    self.jf_sign(self.aiting_biz_ticket, task_code)
             else:
-                self.jf_to_finish(self.aiting_biz_ticket, task_code)
+                need = max(0, (safe_int(task.get('needCount')) or 2) - safe_int(task.get('finishCount')))
+                if '已完成' in finish_text or safe_int(task.get('finish')) == 1 or not need:
+                    self.aiting_receive(task_code)
+                else:
+                    if not self.jf_to_finish(self.aiting_biz_ticket, task_code):
+                        self.log(f'爱听任务: 阅读任务 {task_code} 未激活，本轮跳过阅读')
+                        continue
+                    self.aiting_track_click(task_code)
+                    time.sleep(random.uniform(1, 2))
+                    self.aiting_read_points(task_code, need)
             time.sleep(random.uniform(1, 2))
-        self.log("爱听任务: 开始提交完成任务请求")
-        for _ in range(5):
-            self.aiting_complete_task_api(4)
-            time.sleep(random.uniform(1, 2))
-        if getattr(self, 'aiting_jwt', None) and getattr(self, 'aiting_woread_token', None):
-            self.aiting_new_read_add()
-            time.sleep(2)
-            self.aiting_add_read_time(120)
         self.jf_pop_up(self.aiting_biz_ticket)
         after_tasks = [t for t in self.jf_get_task_detail(self.aiting_biz_ticket) if "邀请" not in t.get('taskName', '')]
         after_done = [t for t in after_tasks if int(t.get('finish') or 0) == 1]
@@ -4890,18 +5765,18 @@ class UserService:
         try:
             res = self.session.post(
                 "https://uphone.wostore.cn/h5api/token-service/getTokenByTicket",
-                data=json.dumps({"ticket": ticket, "channel": "ST-Kuaidai001"}),
+                data=json.dumps({"ticket": ticket, "channel": "ST-Wode"}),
                 headers={
                     "User-Agent": "ChinaUnicom4.x/12.11 (com.chinaunicom.mobilebusiness; build:36; iOS 16.6.0) Alamofire/4.7.3 unicom{version:iphone_c@12.1100}",
                     "Accept": "*/*",
                     "Accept-Encoding": "gzip;q=1.0, compress;q=0.5",
                     "Content-Type": "application/json",
-                    "channel": "ST-Kuaidai001",
+                    "channel": "ST-Wode",
                     "X-Tingyun": "c=A|uBuVhVARE0A",
                     "source": "4",
                     "os": "H5",
                     "Accept-Language": "zh-Hans-CN;q=1.0, en-CN;q=0.9",
-                    "channelCode": "ST-Kuaidai001",
+                    "channelCode": "ST-Wode",
                 },
                 timeout=20,
                 verify=False,
@@ -4950,7 +5825,7 @@ class UserService:
             "Accept-Language": "zh-CN,zh-Hans;q=0.9",
             "Connection": "keep-alive",
             "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 unicom{version:iphone_c@12.0601};ltst;OSVersion/16.6",
+            "User-Agent": "ChinaUnicom.x CFNetwork iOS/16.3.1 unicom{version:iphone_c@13.0100}",
             "Authorization": user_token,
         }
 
@@ -5038,10 +5913,14 @@ class UserService:
         self.log(f"沃云手机: 领取{name}：{res.get('msg', '未知')}", notify=True)
         return res
 
-    def wostore_cloud_activity_login(self, cloud_token, activity_code, login_activity_id=None):
+    def wostore_cloud_activity_login(self, cloud_token, activity_code, login_activity_id=None, channel_id=None):
+        payload = {"identityType": "cloudPhoneLogin", "code": cloud_token,
+                   "activityId": login_activity_id or WOSTORE_CLOUD_LOGIN_ACTIVITY_ID, "device": "device"}
+        if channel_id:
+            payload['channelId'] = channel_id
         res = self.wostore_cloud_activity_post(
             "/h5api/activity-service/user/login",
-            {"identityType": "cloudPhoneLogin", "code": cloud_token, "activityId": login_activity_id or WOSTORE_CLOUD_LOGIN_ACTIVITY_ID, "device": "device"},
+            payload,
             "",
             "获取云任务token",
         )
@@ -5078,6 +5957,8 @@ class UserService:
             self.log(f"沃云手机: 活动[{activity_code}]无可执行任务 - {response_summary(res)}")
             return res
         done = 0
+        pending = {}
+        daily_limit = False
         for task in task_list:
             name = task.get("taskName", "未知任务")
             code = task.get("taskCode", "")
@@ -5087,24 +5968,50 @@ class UserService:
                 self.log(f"沃云手机: 已完成[{name}]")
             elif status in {"UNCLAIMED", "CLAIMABLE", "COMPLETED", "FINISH"}:
                 self.log(f"沃云手机: 领取[{name}]奖励")
-                self.wostore_cloud_receive_task(user_token, activity_code, code)
-            else:
+                result = self.wostore_cloud_receive_task(user_token, activity_code, code)
+                if "每日限完成一个此类任务" in str(result.get("msg", "")):
+                    self.log("沃云手机: 已达当日任务上限，停止本活动")
+                    daily_limit = True
+                    break
+            elif status == "INCOMPLETE":
                 self.log(f"沃云手机: 执行[{name}] 状态 {status or '未知'}")
-                self.wostore_cloud_finish_task(user_token, activity_code, task)
+                result = self.wostore_cloud_finish_task(user_token, activity_code, task)
+                if str(result.get('code')) == '20402':
+                    pending[code] = name
+                if "每日限完成一个此类任务" in str(result.get("msg", "")):
+                    self.log("沃云手机: 已达当日任务上限，停止本活动")
+                    daily_limit = True
+                    break
+            else:
+                self.log(f"沃云手机: 跳过[{name}] 未知状态 {status or '空'}")
         self.log(f"沃云手机: 活动[{activity_code}]执行前已完成 {done}/{len(task_list)} 个任务")
+        if pending and not daily_limit:
+            self.log(f'沃云手机: {len(pending)} 个任务等待服务端进度，稍后补查一次')
+            time.sleep(15)
+            refreshed = self.wostore_cloud_activity_post(
+                '/h5api/activity-service/user/task/list', {'activityCode': activity_code}, user_token, '补查任务进度')
+            detail = refreshed.get('data') or {}
+            current = detail.get('taskList') or detail.get('list') or detail.get('tasks') or refreshed.get('taskList') or []
+            for task in current:
+                code = task.get('taskCode', '')
+                status = str(task.get('status') or task.get('taskStatus') or task.get('state') or '').upper()
+                if code not in pending or status not in {'UNCLAIMED', 'CLAIMABLE', 'COMPLETED', 'FINISH'}:
+                    continue
+                self.log(f'沃云手机: 补领[{pending[code]}]奖励')
+                result = self.wostore_cloud_receive_task(user_token, activity_code, code)
+                if '每日限完成一个此类任务' in str(result.get('msg', '')):
+                    self.log('沃云手机: 已达当日任务上限，停止补领')
+                    break
         return res
 
     def wostore_cloud_finish_task(self, user_token, activity_code, task):
         task_code = task.get("taskCode", "")
         task_name = task.get("taskName") or task.get("taskDesc") or task_code
-        log_code_map = {
-            "0127-006": "012-4",
-        }
         res = self.wostore_cloud_activity_post(
             "/h5api/activity-service/user/task/logs",
             {
                 "logType": "01",
-                "logCode": log_code_map.get(task_code, task_code),
+                "logCode": task_code,
                 "logSource": "01",
                 "logDetail": task_name,
             },
@@ -5112,9 +6019,11 @@ class UserService:
             "完成任务",
         )
         self.log(f"沃云手机: 任务状态：{res.get('msg', '未知')}")
-        time.sleep(2)
-        self.wostore_cloud_receive_task(user_token, activity_code, task_code)
-        return res
+        if str(res.get("code")) != "200":
+            self.log(f"沃云手机: 任务[{task_name}]完成失败，跳过领取")
+            return res
+        time.sleep(15)
+        return self.wostore_cloud_receive_task(user_token, activity_code, task_code)
 
     def wostore_cloud_receive_task(self, user_token, activity_code, task_code):
         res = self.wostore_cloud_activity_post(
@@ -5152,15 +6061,18 @@ class UserService:
     def wostore_points_history_has_prize(self, user_token, goods_id):
         try:
             res = self.session.get(
-                f"https://uphone.wostore.cn/h5api/activity-service/points/v1/lottery/history?page=1&pageSize=10&goodsId={goods_id}",
+                f"https://uphone.wostore.cn/h5api/activity-service/points/v1/lottery/history?page=1&pageSize=20&goodsId={goods_id}",
                 headers=self.wostore_cloud_activity_headers(user_token),
                 timeout=WOSTORE_CLOUD_TIMEOUT,
             ).json()
-            today = datetime.now().strftime("%Y-%m-%d")
+            if res.get('code') != 200:
+                return False
+            dates = (datetime.now().strftime('%Y-%m-%d'), (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d'))
             data = res.get("data") or {}
             records = data if isinstance(data, list) else data.get("records", []) or data.get("list", [])
             for item in records:
-                if str(item.get("createTime") or item.get("drawTime") or "").startswith(today) and item.get("prizeName"):
+                prize = str(item.get('prize_name') or item.get('prizeName') or '')
+                if str(item.get("createTime") or item.get("drawTime") or "").startswith(dates) and WOSTORE_POINTS_STOP_PRIZE in prize and item.get('is_drawn', 1) == 0:
                     return True
         except Exception as e:
             self.log(f"沃云手机: 积分抽奖记录查询异常 {e}")
@@ -5197,7 +6109,7 @@ class UserService:
         prizes = [str(item.get("prizeName") or "未知") for item in results]
         label = "积分单抽" if str(goods_id) == str(WOSTORE_POINTS_GOODS_ID_1) else "积分10连抽"
         self.log(f"沃云手机: {label}：{res.get('msg') or '、'.join(prizes) or '未知'}", notify=True)
-        return any(WOSTORE_POINTS_STOP_PRIZE in prize for prize in prizes)
+        return any(item.get('isDrawn') and WOSTORE_POINTS_STOP_PRIZE in str(item.get('prizeName', '')) for item in results)
 
     def wostore_cloud_device_status(self, cloud_token):
         res = self.wostore_cloud_bucp_get("/servers/resource/instance/list?pageNum=1&pageSize=200", cloud_token)
@@ -5209,6 +6121,13 @@ class UserService:
                 self.log("沃云手机: 设备运行正常")
             elif status == "pre_create":
                 self.wostore_cloud_device_action(cloud_token, "/servers/resource/instance/cpInstanceAction", {"action": "allot", "cpInstanceId": device_id}, "激活设备")
+            elif status == 'ready':
+                headers = self.wostore_cloud_headers(cloud_token)
+                headers.update({'Host': 'uphone.wo-adv.cn', 'channel': 'ST-Wode',
+                                'X-Tingyun': 'c=A|uBuVhVARE0A', 'source': '4', 'os': 'H5'})
+                synced = self.session.get('https://uphone.wo-adv.cn/bucp/servers/resource/instance/syncStatus',
+                    params={'cpInstanceId': device_id}, headers=headers, timeout=WOSTORE_CLOUD_TIMEOUT).json()
+                self.log(f"沃云手机: 同步设备状态 {synced.get('msg', '')}")
             else:
                 self.wostore_cloud_device_action(cloud_token, "/servers/resource/backup/recover", {"cpInstanceId": device_id}, "恢复设备")
         return res
@@ -5218,11 +6137,37 @@ class UserService:
         self.log(f"沃云手机: {label}结果：{res.get('msg', '未知')}")
         return res
 
+    def wostore_refresh_activity_config(self):
+        global WOSTORE_CLOUD_SIGN_CODE, WOSTORE_CLOUD_ACTIVITY_CODES
+        global WOSTORE_CLOUD_LOGIN_ACTIVITY_ID, WOSTORE_LOTTERY_ACTIVITY_CODES
+        if getattr(UserService, '_wostore_config_loaded', False):
+            return
+        UserService._wostore_config_loaded = True
+        try:
+            with requests.Session() as source:
+                data = FailoverSession(source, self).get('https://gitee.com/kele2233/genxin/raw/master/ydid.json', timeout=10).json()
+            def activity(key):
+                value = data.get(key, '')
+                return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', value) else ''
+            if not os.getenv('UNICOM_WOSTORE_SIGN_CODE') and activity('new_sign_code'):
+                WOSTORE_CLOUD_SIGN_CODE = activity('new_sign_code')
+            if not os.getenv('UNICOM_WOSTORE_ACTIVITY_CODES') and not os.getenv('UNICOM_WOSTORE_ACTIVITY_CODE') and activity('new_activity_code'):
+                WOSTORE_CLOUD_ACTIVITY_CODES = [activity('new_activity_code')]
+            if not os.getenv('UNICOM_WOSTORE_LOGIN_ACTIVITY_ID') and activity('activityCode'):
+                WOSTORE_CLOUD_LOGIN_ACTIVITY_ID = activity('activityCode')
+            if not os.getenv('UNICOM_WOSTORE_LOTTERY_ACTIVITY_CODES'):
+                codes = [activity(key) for key in ('activityCode', 'activityCode2') if activity(key)]
+                if codes:
+                    WOSTORE_LOTTERY_ACTIVITY_CODES = list(dict.fromkeys(codes))
+        except Exception as e:
+            self.log(f'沃云手机: 活动配置更新失败 {type(e).__name__}，使用本地配置')
+
     def wostore_cloud_task(self, is_query_only=False):
         self.log("==== 沃云手机 ====")
         if is_query_only:
              self.log("沃云手机: [查询模式] 此平台暂无资产或余额可供查询", notify=True)
              return
+        self.wostore_refresh_activity_config()
         ticket = self.wostore_cloud_get_ticket()
         if not ticket:
              self.log("沃云手机: 获取入口 Ticket 失败 (为空)")
@@ -5246,8 +6191,10 @@ class UserService:
             self.wostore_cloud_points_sign(user_token, WOSTORE_CLOUD_SIGN_CODE)
             self.wostore_cloud_task_list(user_token, activity_code)
         # 抽奖: 使用抽奖专用活动码 (先做该活动专属任务, 再查次数抽奖)
-        for lottery_code in WOSTORE_LOTTERY_ACTIVITY_CODES:
-            lottery_token = self.wostore_cloud_activity_login(cloud_token, lottery_code, login_activity_id=lottery_code)
+        nba_code = 'HD2026101300381'
+        for lottery_code in dict.fromkeys(WOSTORE_LOTTERY_ACTIVITY_CODES + [nba_code]):
+            lottery_token = self.wostore_cloud_activity_login(cloud_token, lottery_code, login_activity_id=lottery_code,
+                                                             channel_id='banner' if lottery_code == nba_code else None)
             if not lottery_token:
                 continue
             self.wostore_cloud_task_list(lottery_token, lottery_code)
@@ -6508,6 +7455,8 @@ class UserService:
                         self.market_task(is_query_only=True)
                     except Exception as e:
                         self.log(f"权益超市查询异常: {e}")
+                if globalConfig.get('enable_jfmall', True):
+                    self.jfmall_task(is_query_only=True)
                 if globalConfig.get("enable_woread", True):
                     try:
                         self.woread_queryTicketAccount()
@@ -6528,6 +7477,10 @@ class UserService:
                         self.ltyp_task(is_query_only=True)
                     except Exception as e:
                         self.log(f"联通云盘查询异常: {e}")
+                if globalConfig.get('enable_kcard', True):
+                    self.kcard_task(is_query_only=True)
+                if globalConfig.get('enable_customer_day', True):
+                    self.customer_day_task(is_query_only=True)
                 if globalConfig.get("enable_wostore", True):
                     try:
                         self.wostore_cloud_task(is_query_only=True)
@@ -6566,6 +7519,10 @@ class UserService:
         else:
             self.log("==== 权益超市 ====")
             self.log("⏭️ 已被总开关关闭，跳过")
+        if globalConfig.get('enable_jfmall', True):
+            self.jfmall_task()
+        if globalConfig.get('enable_customer_day', True):
+            self.customer_day_task()
         if globalConfig.get("enable_woread", True):
             self.woread_task()
         else:
@@ -6590,6 +7547,8 @@ class UserService:
         else:
             self.log("==== 联通云盘 ====")
             self.log("⏭️ 已被总开关关闭，跳过")
+        if globalConfig.get('enable_kcard', True):
+            self.kcard_task()
         if globalConfig.get("enable_wostore", True):
             self.wostore_cloud_task()
         else:
@@ -6668,13 +7627,9 @@ def main():
         u = UserService(idx + 1, config.strip())
         users.append(u)
         if u.appId:
-             print(f"账号[{idx+1}] 识别到 Token#AppId 模式，使用自定义AppId: {u.appId}")
+             print(f"账号[{idx+1}] 识别到 Token#AppId 模式")
         elif u.account_mobile:
              print(f"账号[{idx+1}] 识别到账号密码模式: {mask_str(u.account_mobile)}")
-        try:
-            if u.token_online:
-                u.get_city_info()
-        except: pass
     print(f"共找到{len(accounts)}个账号")
     print("")
     env_amount = os.environ.get("UNICOM_GRAB_AMOUNT", "")
@@ -6707,6 +7662,7 @@ def main():
         ("enable_ttlxj",    "天天领现金"),
         ("enable_ttxc",     "通通乡村"),
         ("enable_market",   "权益超市"),
+        ("enable_jfmall",   "积分商城"),
         ("enable_woread",   "联通阅读"),
         ("enable_aiting",   "联通爱听"),
         ("enable_security", "安全管家"),
@@ -6735,7 +7691,6 @@ def main():
             print(f"  └─ 安徽超级星期五: {ah_status}" + (f" (面额{AH_FRIDAY_AMOUNT}元)" if AH_FRIDAY_AMOUNT else ""))
         if key == "enable_market" and enabled and not query_only and not grab_mode:
             print(f"  └─ 做任务: {'开启' if mc.get('run_task', True) else '关闭'}")
-            print(f"  └─ 会员中心: {'开启' if mc.get('run_member_center', True) else '关闭'}")
             print(f"  └─ 抽奖: {'开启' if mc.get('run_draw', True) else '关闭'}")
             print(f"  └─ 自动领奖: {'开启' if mc.get('run_claim', False) else '关闭'}")
     print(f"推送通知设置为: {'开启' if globalConfig.get('enable_notify', True) else '关闭'}")
@@ -6754,7 +7709,9 @@ def main():
         from concurrent.futures import ThreadPoolExecutor
 
         def run_grab_task(u):
-            u.configure_proxy()
+            if not u.configure_proxy():
+                u.log('代理不可用，跳过该账号')
+                return
             if u.ensure_login():
                 sub_futures = []
                 with ThreadPoolExecutor(max_workers=2) as sub_executor:
@@ -6785,7 +7742,9 @@ def main():
     for u in users:
         print("")
         print(f"🔄 正在初始化账号[{u.index}]...")
-        u.configure_proxy()
+        if not u.configure_proxy():
+            u.log('代理不可用，跳过该账号')
+            continue
         if u.ensure_login():
              print("")
              print(f"------------------ 账号[{u.index}][{mask_str(u.account_mobile)}] ------------------")
