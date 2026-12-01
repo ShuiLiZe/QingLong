@@ -370,10 +370,13 @@ class EnshanAPI:
                 'result': self._build_success_result(payload, message, already_signed, text),
             }
 
-        # 老接口可能只给 code/status
+        # 老接口可能只给 code/status；只认 0/200，且正文里不能有失败字样
         if payload is not None and flag is None:
             code = _find_key(payload, ('code', 'status', 'statusCode'))
-            if str(code) in ('0', '1', '200', 'True', 'true'):
+            combined_lower = combined.lower()
+            if str(code) in ('0', '200') and not any(
+                marker in combined_lower for marker in ('失败', '错误', 'error')
+            ):
                 return {
                     'success': True,
                     'reason': 'ok',
@@ -398,8 +401,18 @@ class EnshanAPI:
         result: Dict[str, Any] = {}
         if isinstance(payload, dict):
             result.update(payload)
-        if not message:
-            message = '今日已签到' if already_signed else '签到成功'
+
+        message = (message or '').strip()
+        # 纯文本接口没有 message 字段，正文本身就是文案
+        if not message and not isinstance(payload, dict):
+            snippet = (text or '').strip()
+            if snippet and '<' not in snippet and len(snippet) <= 60:
+                message = snippet
+        # 只有文案里明确写了“已签到”才算今天已签到；首签接口同样可能返回 credit=0
+        already_signed = already_signed or any(
+            marker in f"{message} {text[:500]}"
+            for marker in ('已签到', '已经签到', '已经签过')
+        )
 
         try:
             credit = int(result.get('credit')) if result.get('credit') not in (None, '') else None
@@ -407,14 +420,14 @@ class EnshanAPI:
             credit = None
         days = result.get('continuous_days')
 
-        if credit and credit > 0:
-            message = f"签到成功，获得 {credit} 积分"
-            if days:
-                message += f"（连续 {days} 天）"
-        elif already_signed or credit == 0:
+        if already_signed:
             message = '今日已签到'
-            if days:
-                message += f"（连续 {days} 天）"
+        elif credit and credit > 0:
+            message = f"签到成功，获得 {credit} 积分"
+        elif not message:
+            message = '签到成功'
+        if days:
+            message += f"（连续 {days} 天）"
 
         result['message'] = message
         if not result.get('raw'):
