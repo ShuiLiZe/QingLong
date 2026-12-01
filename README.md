@@ -1,1 +1,17 @@
 # QingLong
+
+## 脚本
+
+| 脚本 | 说明 | 环境变量 |
+| --- | --- | --- |
+| `恩山论坛.py` | 恩山无线论坛每日签到，多账号，显示昵称/当前积分/本次获得 | `enshanCookie`（必填）、`enshanUA`（可选） |
+| `品赞签到.py` | IPZAN 每周领取 IP | `Pzandaili` |
+| `中国联通.py` | 联通 App 任务合集 | 见脚本内说明 |
+
+### 恩山论坛.py 配置
+
+- `enshanCookie`：填浏览器登录 `www.right.com.cn` 后的整段 Cookie 字符串（需包含 `rHEX_2132_auth`、`rHEX_2132_saltkey` 等）。
+  多账号用 `&` 或换行分隔（Cookie 自身含 `;` 和 `=`，不要用它们分隔）。
+- `enshanUA`（可选）：自定义 User-Agent，不填用默认桌面 Chrome UA。
+- 定时规则建议：`30 8 * * *`。
+- 推送：自动调用青龙自带 `notify.py`，所有账号跑完汇总推送一次。
