@@ -111,28 +111,33 @@ class EnshanSignInManager:
             logger.error(f"加载配置文件失败: {e}")
             raise
 
-    def sign_in_single_account(self, account: Dict[str, Any]) -> Dict[str, Any]:
+    def sign_in_single_account(self, account: Dict[str, Any], index: int = 1) -> Dict[str, Any]:
         """
         单个账号签到
 
         Args:
             account: 账号配置信息
+            index: 账号序号（1 起），用于取不到论坛用户名时显示“账号N”
 
         Returns:
             Dict: 签到结果
         """
-        account_name = account.get('account_name', '未命名账号')
+        # token.json 里的 name 只是备注（如“真号”），不再对外显示；
+        # 显示名优先用签到过程中拿到的论坛真实用户名，取不到就退回“账号N”。
+        label = f"账号{index}"
         cookies = account.get('cookies', '')
         formhash = account.get('formhash', '')
         user_agent = account.get('user_agent')
 
-        logger.info(f"开始执行账号 [{account_name}] 的签到...")
+        logger.info(f"开始执行 {label} 的签到...")
 
         if not cookies:
             error_msg = "cookies为空"
-            logger.error(f"账号 [{account_name}] {error_msg}")
+            logger.error(f"{label} {error_msg}")
             return {
-                'account_name': account_name,
+                'account_name': label,
+                'display_name': label,
+                'index': index,
                 'success': False,
                 'error': error_msg
             }
@@ -149,23 +154,31 @@ class EnshanSignInManager:
                         'success': False,
                         'error': f"签到异常: {str(e)}",
                     }
-                result['account_name'] = account_name
+                display = (result.get('username') or '').strip() or label
+                result['account_name'] = display
+                result['display_name'] = display
+                result['index'] = index
                 result['attempts'] = attempt
                 last_result = result
 
                 if result.get('success'):
-                    logger.info(f"账号 [{account_name}] 签到成功 (第 {attempt} 次尝试)")
+                    message = ((result.get('result') or {}).get('message') or '').strip()
+                    credit_text = (result.get('credit_text') or '').strip()
+                    detail = '，'.join(x for x in (message, credit_text) if x)
+                    logger.info(
+                        f"账号 [{display}] 签到成功 (第 {attempt} 次尝试)：{detail}"
+                    )
                     return result
 
                 error_msg = result.get('error', '未知错误')
-                logger.error(f"账号 [{account_name}] 第 {attempt} 次签到失败: {error_msg}")
+                logger.error(f"账号 [{display}] 第 {attempt} 次签到失败: {error_msg}")
                 if attempt >= MAX_ATTEMPTS:
                     break
                 if not _is_retryable(result):
-                    logger.info(f"账号 [{account_name}] 该错误不可重试，停止尝试")
+                    logger.info(f"账号 [{display}] 该错误不可重试，停止尝试")
                     break
                 logger.info(
-                    f"账号 [{account_name}] 将在 {RETRY_INTERVAL_SECONDS} 秒后重试 "
+                    f"账号 [{display}] 将在 {RETRY_INTERVAL_SECONDS} 秒后重试 "
                     f"(第 {attempt + 1}/{MAX_ATTEMPTS} 次)..."
                 )
                 time.sleep(RETRY_INTERVAL_SECONDS)
@@ -174,9 +187,11 @@ class EnshanSignInManager:
 
         except Exception as e:
             error_msg = f"签到异常: {str(e)}"
-            logger.error(f"账号 [{account_name}] {error_msg}", exc_info=True)
+            logger.error(f"{label} {error_msg}", exc_info=True)
             return {
-                'account_name': account_name,
+                'account_name': label,
+                'display_name': label,
+                'index': index,
                 'success': False,
                 'error': error_msg
             }
@@ -198,7 +213,7 @@ class EnshanSignInManager:
             logger.info(f"正在处理第 {i}/{len(self.accounts)} 个账号")
             logger.info(f"{'='*60}")
 
-            result = self.sign_in_single_account(account)
+            result = self.sign_in_single_account(account, index=i)
             results.append(result)
 
         return results
@@ -245,21 +260,23 @@ class EnshanSignInManager:
             # 添加详细信息
             content_parts.append("📝 详情:")
             for result in results:
-                account_name = result.get('account_name', '未知账号')
+                account_name = (
+                    result.get('display_name')
+                    or f"账号{result.get('index', '?')}"
+                )
                 if result.get('success'):
                     api_result = result.get('result', {})
 
-                    # 解析签到返回的数据
-                    if 'credit' in api_result:
-                        content_parts.append(f"  ✅ [{account_name}] 获得积分: {api_result.get('credit')}")
-                    elif 'message' in api_result:
-                        message = api_result.get('message', '签到成功')
-                        # 限制消息长度
-                        if len(message) > 50:
-                            message = message[:50] + "..."
-                        content_parts.append(f"  ✅ [{account_name}] {message}")
-                    else:
-                        content_parts.append(f"  ✅ [{account_name}] 签到成功")
+                    message = (api_result.get('message') or '签到成功').strip()
+                    # 限制消息长度
+                    if len(message) > 80:
+                        message = message[:80] + "..."
+                    # 积分：当前总积分 + 本次增量（取不到时显示“积分获取失败”）
+                    credit_text = (result.get('credit_text') or '').strip()
+                    line = f"  ✅ [{account_name}] {message}"
+                    if credit_text:
+                        line += f"，{credit_text}"
+                    content_parts.append(line)
                 else:
                     error = result.get('error', '未知错误')
                     # 限制错误消息长度
