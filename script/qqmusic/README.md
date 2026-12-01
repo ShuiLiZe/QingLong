@@ -126,3 +126,22 @@ python3 tests/test_auth_codes.py     # 期望 7/7
 ## 凭证过期怎么办
 
 `qm_keyst` 约 72 小时有效，脚本每次运行首尾各续期一次（`QQConnectLogin.LoginServer/QQLogin`），只要不是连续 3 天没跑，理论上一直续得上。真的过期了，日志/推送会写「需要重新抓 qm_keyst」：浏览器登录 [y.qq.com](https://y.qq.com) → F12 → Application → Cookies → `qm_keyst`，按 `uin#qm_keyst` 更新 `QQMUSIC_CK`。
+
+## 青龙部署
+
+```bash
+# 1. 脚本
+mkdir -p /ql/data/scripts/YG224586_QingLong/script
+# 把本目录拷到 /ql/data/scripts/YG224586_QingLong/script/qqmusic
+
+# 2. 凭证（600，别进 git）
+mkdir -p /ql/data/qqmusic && chmod 700 /ql/data/qqmusic
+printf 'uin#qm_keyst\n' > /ql/data/qqmusic/ck.txt && chmod 600 /ql/data/qqmusic/ck.txt
+
+# 3. 定时任务
+#    主任务：sh YG224586_QingLong/script/qqmusic/run.sh            cron 5 8 * * *
+#    定时金币：sh YG224586_QingLong/script/qqmusic/run.sh --only app_task_claim   cron 5 12,18,22 * * *
+```
+
+`run.sh` 负责注入 `QQMUSIC_CK`（读 ck.txt）与 `QQMUSIC_DATA_DIR=/ql/data/qqmusic`；
+若青龙环境变量里已配 `QQMUSIC_CK`，以环境变量为准。
