@@ -261,7 +261,8 @@ class QMClient:
 
     # --- 通道 --------------------------------------------------------------
     def signed(self, module: str, method: str, param: dict | None = None,
-               req_key: str = "req_0", comm_extra: dict | None = None) -> dict:
+               req_key: str = "req_0", comm_extra: dict | None = None,
+               cgi_key: str = "") -> dict:
         """h5 签名通道。返回 req_0 节点（含 data）。"""
         comm = {
             "g_tk": time33(self.key), "uin": int(self.uin),
@@ -274,7 +275,10 @@ class QMClient:
             "comm": comm,
             req_key: {"module": module, "method": method, "param": param or {}},
         }, separators=(",", ":"))
-        tail = "?_={}&sign={}".format(int(time.time() * 1000), zzc(body))
+        if cgi_key:                       # App 端会在 URL 里带上 cgi 名，部分接口缺它会 100018
+            tail = "?_webcgikey={}&_={}&sign={}".format(cgi_key, int(time.time() * 1000), zzc(body))
+        else:
+            tail = "?_={}&sign={}".format(int(time.time() * 1000), zzc(body))
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Cookie": self._cookie(),

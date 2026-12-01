@@ -20,6 +20,7 @@ from qm_tasks import MOD_ACT_TASK, MOD_COIN_SIGN, MOD_FLOOR
 
 APP_COIN_COMM = {"ct": 11, "cv": 21000508, "mesh_devops": "DevopsCoinCenter3"}
 APP_TASK_COMM = {"ct": 23, "cv": 0, "mesh_devops": "DevopsBase"}
+APP_REPORT_COMM = {"ct": 23, "cv": 0, "mesh_devops": ""}
 
 FLOOR_PAGES = (
     ("18NtBy", [71, 98, 100, 99, 77]),
@@ -174,9 +175,10 @@ class AppTasks(object):
         return ret, coins, d
 
     def _report(self, act_id, task_id, act_data=1):
+        # 参数与 App 抓包一致：fromID + 空 mesh + URL 带 _webcgikey（缺了会被 100018/100023 拒）
         node = self.c.signed(MOD_ACT_TASK, "TaskActDataReport", {
-            "actID": act_id, "taskID": task_id, "actData": act_data,
-        }, comm_extra=APP_TASK_COMM)
+            "actID": act_id, "taskID": task_id, "actData": act_data, "fromID": "toptab",
+        }, comm_extra=APP_REPORT_COMM, cgi_key="TaskActDataReport")
         return _ret(node) in (0, None)
 
     def _claim_ready(self, tasks, name, check_only):
