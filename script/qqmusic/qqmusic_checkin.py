@@ -52,10 +52,14 @@ from qm_base import (  # noqa: E402
     write_json,
 )
 from qm_client import LoginExpired, QMClient, QMError  # noqa: E402
+from qm_app import AppTasks  # noqa: E402
 from qm_tasks import Tasks  # noqa: E402
 
 # 执行顺序：签到在前，领奖在后（有的奖励要求当天已签）
 MODULE_ORDER = [
+    "app_task_claim",
+    "app_task_report",
+    "app_ad_task",
     "task_center_sign",
     "vip_sign",
     "coin_sign",
@@ -117,12 +121,13 @@ def run_account(account, modules, args, log) -> dict:
 
     # 2) 逐模块执行，单项隔离
     box = Tasks(client, log)
+    abox = AppTasks(client, log)
     for key in MODULE_ORDER:
         if not modules.get(key):
             if args.debug:
                 log("跳过", "{} 已关闭".format(MODULE_LABELS[key]))
             continue
-        fn = getattr(box, key, None)
+        fn = getattr(box, key, None) or getattr(abox, key, None)
         if not fn:
             continue
         try:

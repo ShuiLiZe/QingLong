@@ -57,6 +57,23 @@ python3 qqmusic_checkin.py --fresh    # 忽略本地缓存的续期 key
 
 **不做**：伪造听歌/分享上报、刷时长、广告任务、临时收藏/关注、红包雨、自动补签、任何绕过风控的操作。
 
+## App 端（金币中心 / 活动中心）任务
+
+`qm_app.py` 复刻手机 App 的同一套 h5 签名接口（`qm_keyst` 通用，无需额外抓 App 凭证）。
+任务清单来自 `FloorManagerSvr/GetFloors`（PageID `18NtBy` 的 71/98/100/99/77 楼层 + `songpopup` 的 81/84/85），
+领取走 `ActTaskNewSvr/AwardTaskPrize`。
+
+| 模块 | 默认 | 说明 |
+| --- | --- | --- |
+| `app_task_claim` | 开 | 楼层 + 定时宝箱（`ZGp4ja`）+ 金币连签（`Z25hHGi`）里所有 `State==2` 的任务一次领完，实测单轮 +254 金币 |
+| `app_task_report` | 关 | 听歌/分享/收藏类 `State==1` 任务。上报 `TaskActDataReport` 被服务端拒（`100018`），需 App 真机计数，代码保留待查 |
+| `app_ad_task` | 关 | 看视频/广告类（Type 1003/8000，共 60+ 项，单日最高 6000 金币）。同上，`100023` 拒绝 |
+
+上限可用 `QQMUSIC_REPORT_MAX`、`QQMUSIC_AD_MAX` 调整（默认 10 / 12）。
+
+> 楼层里的任务文案含「听歌 / 收藏 / 分享 / 看视频」四类，脚本只做**已由服务端判定完成**（`State==2`）的领奖，
+> 不伪造播放、不刷广告进度，避免风控。
+
 ## 与底稿的差异
 
 底稿：[cbywyz/ha-qqmusic-checkin](https://github.com/cbywyz/ha-qqmusic-checkin)（单账号、7 个会员侧模块、无推送、无脱敏）。

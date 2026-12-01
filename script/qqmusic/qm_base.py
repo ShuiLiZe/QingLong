@@ -85,6 +85,9 @@ DEFAULT_MODULES = {
     "coin_lottery_sign": True,   # 金币抽奖活动签到（附属签到）
     "daily_task_claim": True,    # 领取「已完成」的每日任务奖励
     "coin_lottery_draw": False,  # 金币抽奖（消耗金币，默认关，需显式开启）
+    "app_task_claim": True,      # App 金币中心/活动中心全部「可领」任务
+    "app_task_report": False,    # App 行为类任务（服务端 100018 拒绝，需真机计数）
+    "app_ad_task": False,        # App 看视频类任务（需真机广告计时，同上）
 }
 
 MODULE_LABELS = {
@@ -99,6 +102,9 @@ MODULE_LABELS = {
     "coin_lottery_sign": "金币抽奖签到",
     "daily_task_claim": "每日任务领奖",
     "coin_lottery_draw": "金币抽奖",
+    "app_task_claim": "App任务领奖",
+    "app_task_report": "App行为任务",
+    "app_ad_task": "App看视频任务",
 }
 
 
@@ -375,6 +381,14 @@ def env_bool(name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def env_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
 
 
 def sleep(seconds: float) -> None:
