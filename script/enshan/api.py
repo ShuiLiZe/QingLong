@@ -1,19 +1,129 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-恩山论坛API模块
+恩山论坛 API 模块
 
-提供恩山论坛签到相关的API接口
+2026-12-01 重写说明：
+    只有签到页 https://www.right.com.cn/forum/erling_qd-sign_in.html 被阿里云 ESA 拦截
+    （响应头 X-Tengine-Error: denied by http_security_level_rule），返回的是滑块验证页
+    （aliyunCaptcha-sliding-slider / WAF_NC），里面没有 oo=[...] 数组，
+    原脚本基于 oo 数组的 JS 解码方案在该页面上完全失效，拿不到 formhash。
+
+    现在改为：
+    1. formhash 从同站未被拦截的页面获取（论坛首页 → 积分页 → 移动端 profile 接口），
+       配置里的 formhash 只作最后兜底；
+    2. 签到请求不再访问 erling_qd-sign_in.html，直接 POST 签到接口，Referer 为论坛首页；
+    3. 全程使用 requests.Session，保留 acw_tc 等响应下发的 cookie；
+    4. 判定基于真实响应内容：成功 / 今日已签到 / WAF 拦截（可重试）/ cookie 失效（不可重试）。
 """
 
 import json
 import logging
 import re
-from typing import Dict, Optional, List
+from typing import Any, Dict, Optional, Tuple
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+BASE_URL = 'https://www.right.com.cn/forum'
+INDEX_URL = f'{BASE_URL}/'
+CREDIT_URL = f'{BASE_URL}/home.php?mod=spacecp&ac=credit'
+PROFILE_API_URL = f'{BASE_URL}/api/mobile/index.php?version=4&module=profile'
+SIGN_URL = f'{BASE_URL}/plugin.php?id=erling_qd:action&action=sign'
+
+# 依次尝试的 formhash 来源：(说明, URL, 响应类型)
+FORMHASH_SOURCES = (
+    ('论坛首页', INDEX_URL, 'html'),
+    ('积分页', CREDIT_URL, 'html'),
+    ('移动端接口', PROFILE_API_URL, 'json'),
+)
+
+# 阿里云 ESA / WAF 拦截特征
+WAF_MARKERS = (
+    'aliyunCaptcha',
+    'WAF_NC',
+    'http_security_level_rule',
+    'X-Tengine-Error',
+)
+
+# 未登录 / 游客特征（用于页面探测）
+GUEST_MARKERS = (
+    '抱歉，您尚未登录',
+    '您尚未登录',
+    '您需要登录后才可以',
+    '您还不是会员',
+    '请先登录',
+    '登录后才能继续',
+    'member.php?mod=logging&action=login',
+)
+
+# 判定签到响应时用的严格子集：页面里出现登录链接不足以证明 cookie 失效
+GUEST_MARKERS_STRICT = GUEST_MARKERS[:-1]
+
+# 签到成功 / 今日已签到特征
+SUCCESS_MARKERS = (
+    '签到成功',
+    '签到获得',
+    '已签到',
+    '已经签到',
+)
+
+# formhash 提取：退出链接里的 formhash=xxx，以及表单里的 name="formhash" value="xxx"
+FORMHASH_PATTERNS = (
+    r'member\.php\?mod=logging(?:&amp;|&)action=logout(?:&amp;|&)formhash=([0-9a-zA-Z]{8})',
+    r'name=["\']formhash["\'][^>]{0,40}?value=["\']([0-9a-zA-Z]{8})["\']',
+    r'value=["\']([0-9a-zA-Z]{8})["\'][^>]{0,40}?name=["\']formhash["\']',
+)
+
+
+def _parse_cookie_string(cookies: str) -> Dict[str, str]:
+    """把 Cookie 字符串拆成字典（同名取最后一个）。"""
+    jar: Dict[str, str] = {}
+    if not cookies:
+        return jar
+    for raw in cookies.split(';'):
+        part = raw.strip()
+        if not part or '=' not in part:
+            continue
+        key, value = part.split('=', 1)
+        key = key.strip()
+        if key:
+            jar[key] = value.strip()
+    return jar
+
+
+def _looks_like_waf(text: str) -> bool:
+    if not text:
+        return False
+    return any(marker in text for marker in WAF_MARKERS)
+
+
+def _looks_like_guest(text: str) -> bool:
+    if not text:
+        return False
+    return any(marker in text for marker in GUEST_MARKERS)
+
+
+def _find_key(data: Any, keys: Tuple[str, ...], depth: int = 0) -> Optional[Any]:
+    """在嵌套 dict / list 里按 key 名找第一个非空值。"""
+    if depth > 6:
+        return None
+    if isinstance(data, dict):
+        for key in keys:
+            value = data.get(key)
+            if value not in (None, '', [], {}):
+                return value
+        for value in data.values():
+            found = _find_key(value, keys, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(data, list):
+        for item in data:
+            found = _find_key(item, keys, depth + 1)
+            if found is not None:
+                return found
+    return None
 
 
 class EnshanAPI:
@@ -25,235 +135,29 @@ class EnshanAPI:
 
         Args:
             cookies: 用户的Cookie字符串
-            formhash: 表单hash值，用于验证请求（可选，自动获取）
+            formhash: 表单hash值，仅作为自动获取失败时的兜底
             user_agent: 用户代理字符串，可选
         """
-        self.cookies = cookies
-        self.formhash = formhash or ""
+        self.cookies = cookies or ''
+        self.formhash = (formhash or '').strip()
+        self.formhash_source: Optional[str] = None
         self.user_agent = user_agent or (
             'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
             'AppleWebKit/537.36 (KHTML, like Gecko) '
             'Chrome/144.0.0.0 Safari/537.36'
         )
-        self.sign_url = 'https://www.right.com.cn/forum/plugin.php?id=erling_qd:action&action=sign'
-        self.sign_in_page_url = 'https://www.right.com.cn/forum/erling_qd-sign_in.html'
-        self.base_url = 'https://www.right.com.cn/forum'
+        self.sign_url = SIGN_URL
+        self.base_url = BASE_URL
+        # Session 负责保存 acw_tc 等响应下发的 cookie，后续请求自动携带
+        self.session = requests.Session()
+        self.session.cookies.update(_parse_cookie_string(self.cookies))
+        # 探测过程中是否见到过 WAF 页 / 游客页，用于失败归因
+        self._saw_waf = False
+        self._saw_guest = False
 
-    @staticmethod
-    def _rotl8(x: int, r: int) -> int:
-        """8-bit rotate left."""
-        x &= 0xFF
-        r &= 7
-        return ((x << r) & 0xFF) | (x >> (8 - r))
-
-    @staticmethod
-    def _rotr8(x: int, r: int) -> int:
-        """8-bit rotate right."""
-        x &= 0xFF
-        r &= 7
-        return (x >> r) | ((x << (8 - r)) & 0xFF)
-
-    @staticmethod
-    def _extract_oo(html: str) -> Optional[List[int]]:
-        match = re.search(r"oo\s*=\s*\[([^\]]+)\]", html)
-        if not match:
-            return None
-        tokens = re.findall(r"0x[0-9a-fA-F]+|\d+", match.group(1))
-        if not tokens:
-            return None
-        values = []
-        for token in tokens:
-            if token.lower().startswith("0x"):
-                values.append(int(token, 16))
-            else:
-                values.append(int(token))
-        return values
-
-    @staticmethod
-    def _extract_wi(html: str) -> Optional[int]:
-        match = re.search(r'setTimeout\("\w+\((\d+)\)"', html)
-        if match:
-            return int(match.group(1))
-        match = re.search(r"\b\w+\((\d+)\)", html)
-        if match:
-            return int(match.group(1))
-        return None
-
-    @staticmethod
-    def _extract_loop1_params(html: str) -> Optional[Dict[str, int]]:
-        pattern = (
-            r"qo\s*=\s*(\d+);\s*do\{.*?oo\[qo\]=\(-oo\[qo\]\)&0xff;.*?"
-            r"oo\[qo\]=\(\(\(oo\[qo\]>>(\d+)\)\|\(\(oo\[qo\]<<(\d+)\)&0xff\)\)\-(\d+)\)&0xff;.*?"
-            r"\}\s*while\(--qo>=2\);"
-        )
-        match = re.search(pattern, html, re.S)
-        if not match:
-            return None
-        return {
-            "start": int(match.group(1)),
-            "shift_r": int(match.group(2)),
-            "shift_l": int(match.group(3)),
-            "sub": int(match.group(4)),
-        }
-
-    @staticmethod
-    def _extract_loop2_start(html: str) -> Optional[int]:
-        match = re.search(
-            r"qo\s*=\s*(\d+);\s*do\s*\{[^}]*?oo\[qo\]\s*=\s*\(oo\[qo\]\s*-\s*oo\[qo\s*-\s*1\]\)\s*&\s*0xff;[^}]*?\}\s*while\s*\(\s*--\s*qo\s*>=\s*3\s*\)",
-            html,
-            re.S,
-        )
-        if not match:
-            return None
-        return int(match.group(1))
-
-    @staticmethod
-    def _extract_loop3_params(html: str) -> Optional[Dict[str, int]]:
-        block_match = re.search(
-            r"qo\s*=\s*1;\s*for\s*\(.*?\)\s*\{(.*?)\}\s*po\s*=",
-            html,
-            re.S,
-        )
-        if not block_match:
-            return None
-        block = block_match.group(1)
-
-        upper_match = re.search(r"qo\s*>\s*(\d+)\)\s*break", block)
-        if not upper_match:
-            return None
-        upper = int(upper_match.group(1))
-
-        assign_match = re.search(r"oo\[qo\]\s*=\s*(.+?);", block, re.S)
-        if not assign_match:
-            return None
-        expr = assign_match.group(1)
-
-        add_nums = re.findall(r"\+\s*(\d+)", expr)
-        if len(add_nums) < 2:
-            return None
-        add1 = int(add_nums[0])
-        add2 = int(add_nums[1])
-
-        shift_nums = re.findall(r"<<\s*(\d+)|>>\s*(\d+)", expr)
-        shifts = []
-        for left, right in shift_nums:
-            if left:
-                shifts.append(int(left))
-            if right:
-                shifts.append(int(right))
-        if len(shifts) < 2:
-            return None
-        rot_l = shifts[0]
-        return {
-            "upper": upper,
-            "add1": add1,
-            "add2": add2,
-            "rot_l": rot_l,
-        }
-
-    @staticmethod
-    def _extract_mod_skip(html: str) -> int:
-        match = re.search(r"qo\s*%\s*(\d+)", html)
-        if not match:
-            return 7
-        return int(match.group(1))
-
-    def _decode_po(self, oo_hex: List[int], wi: int, params: Dict[str, int]) -> str:
-        oo = [b & 0xFF for b in oo_hex]
-        if len(oo) < 6:
-            return ""
-
-        last_index = len(oo) - 1
-
-        loop1_start = params["loop1_start"]
-        loop2_start = params["loop2_start"]
-        loop3_upper = params["loop3_upper"]
-        shift_r = params["shift_r"]
-        shift_l = params["shift_l"]
-        sub = params["sub"]
-        add1 = params["add1"]
-        add2 = params["add2"]
-        rot_l = params["rot_l"]
-        mod_skip = params["mod_skip"]
-
-        qo = min(loop1_start, last_index - 1)
-        while True:
-            oo[qo] = (-oo[qo]) & 0xFF
-            if (shift_r + shift_l) == 8:
-                oo[qo] = (self._rotr8(oo[qo], shift_r) - sub) & 0xFF
-            else:
-                oo[qo] = (((oo[qo] >> shift_r) | ((oo[qo] << shift_l) & 0xFF)) - sub) & 0xFF
-            qo -= 1
-            if qo < 2:
-                break
-
-        qo = min(loop2_start, last_index - 2)
-        while True:
-            oo[qo] = (oo[qo] - oo[qo - 1]) & 0xFF
-            qo -= 1
-            if qo < 3:
-                break
-
-        for qo in range(1, min(loop3_upper, last_index - 1) + 1):
-            x = (oo[qo] + add1) & 0xFF
-            x = (x + add2) & 0xFF
-            oo[qo] = self._rotl8(x, rot_l)
-
-        po_chars = []
-        for qo in range(1, last_index):
-            if qo % mod_skip != 0:
-                po_chars.append(chr((oo[qo] ^ (wi & 0xFF)) & 0xFF))
-
-        return "".join(po_chars)
-
-    @staticmethod
-    def _extract_cookie_kv(decoded_js: str) -> Optional[str]:
-        match = re.search(r"document\.cookie=['\"]([^'\"]+)['\"]", decoded_js)
-        if not match:
-            return None
-        cookie_str = match.group(1).strip()
-        if not cookie_str:
-            return None
-        return cookie_str.split(';', 1)[0].strip()
-
-    @staticmethod
-    def _upsert_cookie(base_cookies: str, new_cookie_kv: str) -> str:
-        if not new_cookie_kv or '=' not in new_cookie_kv:
-            return base_cookies
-        new_key, new_value = new_cookie_kv.split('=', 1)
-        new_key = new_key.strip()
-        new_value = new_value.strip()
-
-        parts = []
-        replaced = False
-        for raw in base_cookies.split(';'):
-            part = raw.strip()
-            if not part or '=' not in part:
-                continue
-            key, value = part.split('=', 1)
-            key = key.strip()
-            if key == new_key:
-                parts.append(f"{new_key}={new_value}")
-                replaced = True
-            else:
-                parts.append(f"{key}={value.strip()}")
-
-        if not replaced:
-            parts.append(f"{new_key}={new_value}")
-
-        return '; '.join(parts)
-
-    @staticmethod
-    def _extract_formhash(html: str) -> Optional[str]:
-        match = re.search(
-            r"member\.php\?mod=logging(?:&amp;|&)action=logout(?:&amp;|&)formhash=([0-9a-fA-F]+)",
-            html,
-        )
-        if not match:
-            return None
-        return match.group(1)
-
-    def _get_clearance_headers(self) -> Dict[str, str]:
+    # ------------------------------------------------------------------ 请求头
+    def _page_headers(self, referer: Optional[str] = None) -> Dict[str, str]:
+        """GET 页面用请求头。"""
         return {
             'User-Agent': self.user_agent,
             'Accept': (
@@ -273,90 +177,11 @@ class EnshanAPI:
             'Sec-Fetch-Mode': 'navigate',
             'Sec-Fetch-User': '?1',
             'Sec-Fetch-Dest': 'document',
-            'Referer': self.sign_in_page_url,
-            'Cookie': self.cookies
+            'Referer': referer or INDEX_URL,
         }
-
-    def _merge_response_cookies(self, response: requests.Response) -> None:
-        for name, value in response.cookies.items():
-            self.cookies = self._upsert_cookie(self.cookies, f"{name}={value}")
-
-    def _refresh_clearance_cookie(self) -> Optional[str]:
-        try:
-            response = requests.get(
-                self.sign_in_page_url,
-                headers=self._get_clearance_headers(),
-                timeout=30
-            )
-        except requests.RequestException as exc:
-            logger.warning("获取WAF页面失败，可能影响签到: %s", exc)
-            return None
-        # print(response.text)
-        self._merge_response_cookies(response)
-
-        if "oo" not in response.text:
-            formhash = self._extract_formhash(response.text)
-            if formhash:
-                self.formhash = formhash
-            return response.text
-
-        oo = self._extract_oo(response.text)
-        wi = self._extract_wi(response.text)
-        if not oo or wi is None:
-            logger.warning("WAF响应解析失败，无法提取解密参数")
-            return None
-
-        loop1 = self._extract_loop1_params(response.text)
-        loop2_start = self._extract_loop2_start(response.text)
-        loop3 = self._extract_loop3_params(response.text)
-        if not loop1 or loop2_start is None or not loop3:
-            logger.warning("WAF解密参数提取失败")
-            return None
-
-        mod_skip = self._extract_mod_skip(response.text)
-        params = {
-            "loop1_start": loop1["start"],
-            "loop2_start": loop2_start,
-            "loop3_upper": loop3["upper"],
-            "shift_r": loop1["shift_r"],
-            "shift_l": loop1["shift_l"],
-            "sub": loop1["sub"],
-            "add1": loop3["add1"],
-            "add2": loop3["add2"],
-            "rot_l": loop3["rot_l"],
-            "mod_skip": mod_skip,
-        }
-
-        decoded_js = self._decode_po(oo, wi, params)
-        cookie_kv = self._extract_cookie_kv(decoded_js)
-        if not cookie_kv:
-            logger.warning("WAF解密成功但未找到cookie")
-            return None
-
-        self.cookies = self._upsert_cookie(self.cookies, cookie_kv)
-        logger.info("已获取并更新 https_ydclearance cookie")
-
-        try:
-            follow = requests.get(
-                self.sign_in_page_url,
-                headers=self._get_clearance_headers(),
-                timeout=30
-            )
-        except requests.RequestException:
-            return None
-        self._merge_response_cookies(follow)
-        formhash = self._extract_formhash(follow.text)
-        if formhash:
-            self.formhash = formhash
-        return follow.text
 
     def get_headers(self) -> Dict[str, str]:
-        """
-        获取请求头
-
-        Returns:
-            Dict[str, str]: 请求头字典
-        """
+        """签到 POST 用请求头（Referer 为论坛首页，不再指向被 WAF 拦截的签到页）。"""
         return {
             'User-Agent': self.user_agent,
             'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -372,9 +197,231 @@ class EnshanAPI:
             'Sec-Fetch-Site': 'same-origin',
             'Sec-Fetch-Mode': 'cors',
             'Sec-Fetch-Dest': 'empty',
-            'Referer': self.sign_in_page_url,
-            'Cookie': self.cookies
+            'Referer': INDEX_URL,
         }
+
+    # ------------------------------------------------------------- formhash 获取
+    @staticmethod
+    def extract_formhash(text: str) -> Optional[str]:
+        """从 HTML 里提取 formhash。"""
+        if not text:
+            return None
+        for pattern in FORMHASH_PATTERNS:
+            match = re.search(pattern, text)
+            if match:
+                return match.group(1)
+        return None
+
+    def _fetch_one(self, name: str, url: str, kind: str) -> Tuple[Optional[str], str]:
+        """
+        访问一个候选页并尝试取 formhash。
+
+        Returns:
+            (formhash 或 None, 归因说明)
+        """
+        try:
+            response = self.session.get(url, headers=self._page_headers(), timeout=30)
+        except requests.RequestException as exc:
+            logger.warning("%s 请求失败: %s", name, exc)
+            return None, 'network'
+
+        text = response.text or ''
+        if response.headers.get('X-Tengine-Error') or _looks_like_waf(text):
+            self._saw_waf = True
+            logger.warning("%s 被 WAF 拦截（HTTP %s），跳过", name, response.status_code)
+            return None, 'waf'
+        if response.status_code >= 400:
+            logger.warning("%s 返回 HTTP %s，跳过", name, response.status_code)
+            return None, 'http'
+
+        if kind == 'json':
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                formhash = _find_key(payload, ('formhash',))
+                if isinstance(formhash, str) and formhash.strip():
+                    return formhash.strip(), 'ok'
+                message = _find_key(payload, ('message', 'msg', 'error'))
+                logger.warning("%s 未返回 formhash: %s", name, str(message)[:120])
+                if _looks_like_guest(str(message)):
+                    self._saw_guest = True
+                return None, 'no_formhash'
+
+        # 游客页面也带一个会话级 formhash（搜索框/登录框），不能当登录态用。
+        # 有退出链接里的 formhash 才是已登录的铁证。
+        logout_match = re.search(FORMHASH_PATTERNS[0], text)
+        if logout_match:
+            return logout_match.group(1), 'ok'
+
+        if 'action=logout' not in text and _looks_like_guest(text):
+            self._saw_guest = True
+            logger.warning("%s 显示未登录/游客页面，cookie 疑似失效", name)
+            return None, 'guest'
+
+        formhash = self.extract_formhash(text)
+        if formhash:
+            return formhash, 'ok'
+
+        if _looks_like_guest(text):
+            self._saw_guest = True
+            logger.warning("%s 未提取到 formhash，且页面显示未登录", name)
+        else:
+            logger.warning("%s 未提取到 formhash", name)
+        return None, 'no_formhash'
+
+    def get_formhash(self) -> Optional[str]:
+        """
+        按顺序从未被 WAF 拦截的页面获取 formhash，全部失败才用配置兜底。
+
+        Returns:
+            formhash 字符串，全部失败返回 None
+        """
+        for name, url, kind in FORMHASH_SOURCES:
+            formhash, reason = self._fetch_one(name, url, kind)
+            if formhash:
+                self.formhash = formhash
+                self.formhash_source = name
+                logger.info("已从「%s」获取 formhash", name)
+                return formhash
+
+        if self.formhash:
+            self.formhash_source = '配置文件'
+            logger.warning("在线获取 formhash 失败，使用配置文件里的 formhash 兜底")
+            return self.formhash
+
+        return None
+
+    # ------------------------------------------------------------------ 签到
+    def _post_sign(self, formhash: str) -> Dict:
+        """发送签到请求并解析结果。"""
+        try:
+            response = self.session.post(
+                self.sign_url,
+                headers=self.get_headers(),
+                data={'formhash': formhash},
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            return {
+                'success': False,
+                'reason': 'network',
+                'error': f"签到请求失败: {exc}",
+            }
+
+        text = response.text or ''
+        status = response.status_code
+
+        if response.headers.get('X-Tengine-Error') or _looks_like_waf(text):
+            return {
+                'success': False,
+                'reason': 'waf',
+                'error': 'WAF拦截：签到接口返回阿里云滑块验证页，可稍后重试',
+            }
+
+        if status >= 400:
+            return {
+                'success': False,
+                'reason': 'network' if status >= 500 else 'http',
+                'error': f"签到接口返回 HTTP {status}",
+            }
+
+        # 先看是不是 JSON
+        payload: Optional[Dict[str, Any]] = None
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                payload = parsed
+            else:
+                payload = {'data': parsed}
+        except ValueError:
+            payload = None
+
+        message = ''
+        if payload is not None:
+            found = _find_key(payload, ('message', 'msg', 'info', 'error', 'errmsg'))
+            if isinstance(found, str):
+                message = found.strip()
+
+        combined = f"{message} {text[:1000]}"
+
+        if any(marker in combined for marker in GUEST_MARKERS_STRICT):
+            return {
+                'success': False,
+                'reason': 'cookie_invalid',
+                'error': 'cookie已失效，请更新',
+            }
+
+        already_signed = (
+            ('已签到' in combined) or ('已经签到' in combined) or ('已经签过' in combined)
+        )
+        hit_marker = already_signed or any(marker in combined for marker in SUCCESS_MARKERS)
+
+        # JSON 里明确的 success 布尔值优先，其次才看文案特征
+        flag = _find_key(payload, ('success',)) if payload is not None else None
+        if isinstance(flag, str):
+            flag = flag.strip().lower() in ('true', '1', 'ok', 'success')
+
+        if flag is True or (flag is None and hit_marker) or (flag is False and already_signed):
+            return {
+                'success': True,
+                'reason': 'ok',
+                'result': self._build_success_result(payload, message, already_signed, text),
+            }
+
+        # 老接口可能只给 code/status
+        if payload is not None and flag is None:
+            code = _find_key(payload, ('code', 'status', 'statusCode'))
+            if str(code) in ('0', '1', '200', 'True', 'true'):
+                return {
+                    'success': True,
+                    'reason': 'ok',
+                    'result': self._build_success_result(payload, message, already_signed, text),
+                }
+
+        snippet = (message or text).strip().replace('\n', ' ')[:120]
+        return {
+            'success': False,
+            'reason': 'unknown',
+            'error': f"签到结果无法识别: {snippet}",
+        }
+
+    @staticmethod
+    def _build_success_result(
+        payload: Optional[Dict[str, Any]],
+        message: str,
+        already_signed: bool,
+        text: str,
+    ) -> Dict[str, Any]:
+        """把插件返回的字段整理成通知里好读的结果。"""
+        result: Dict[str, Any] = {}
+        if isinstance(payload, dict):
+            result.update(payload)
+        if not message:
+            message = '今日已签到' if already_signed else '签到成功'
+
+        try:
+            credit = int(result.get('credit')) if result.get('credit') not in (None, '') else None
+        except (TypeError, ValueError):
+            credit = None
+        days = result.get('continuous_days')
+
+        if credit and credit > 0:
+            message = f"签到成功，获得 {credit} 积分"
+            if days:
+                message += f"（连续 {days} 天）"
+        elif already_signed or credit == 0:
+            message = '今日已签到'
+            if days:
+                message += f"（连续 {days} 天）"
+
+        result['message'] = message
+        if not result.get('raw'):
+            result['raw'] = (
+                json.dumps(payload, ensure_ascii=False)[:300] if payload else text[:300]
+            )
+        return result
 
     def sign_in(self) -> Dict:
         """
@@ -383,65 +430,80 @@ class EnshanAPI:
         Returns:
             Dict: 签到结果
                 {
-                    'success': bool,  # 是否成功
-                    'result': dict,   # 成功时的结果数据
-                    'error': str      # 失败时的错误信息
+                    'success': bool,   # 是否成功
+                    'result': dict,    # 成功时的结果数据（含 message）
+                    'error': str,      # 失败时的错误信息
+                    'reason': str      # ok / waf / cookie_invalid / network / http / unknown
                 }
         """
         logger.info("开始执行恩山论坛签到...")
-        self._refresh_clearance_cookie()
-        if not self.formhash:
-            error_msg = "未获取到formhash，无法签到"
+        self._saw_waf = False
+        self._saw_guest = False
+
+        formhash = self.get_formhash()
+        if not formhash:
+            if self._saw_guest:
+                error_msg = 'cookie已失效，请更新'
+                reason = 'cookie_invalid'
+            elif self._saw_waf:
+                error_msg = 'WAF拦截：获取 formhash 的页面均被拦截，可稍后重试'
+                reason = 'waf'
+            else:
+                error_msg = '未获取到formhash，无法签到'
+                reason = 'unknown'
             logger.error(error_msg)
-            return {
-                'success': False,
-                'error': error_msg
-            }
-        headers = self.get_headers()
-        data = {
-            'formhash': self.formhash
-        }
-        try:
-            response = requests.post(
-                self.sign_url,
-                headers=headers,
-                data=data,
-                timeout=30
-            )
+            return {'success': False, 'reason': reason, 'error': error_msg}
 
-            # 检查响应状态
-            response.raise_for_status()
+        logger.info("使用 formhash（来源：%s）提交签到", self.formhash_source or '未知')
+        result = self._post_sign(formhash)
 
-            # 尝试解析JSON响应
-            try:
-                result = response.json()
-            except json.JSONDecodeError:
-                result = {
-                    'status': 'success',
-                    'message': response.text
-                }
+        if result.get('success'):
+            user_info = self.get_user_info()
+            if user_info:
+                result['result']['user'] = user_info
+            logger.info("恩山论坛签到成功: %s", result['result'].get('message'))
+        else:
+            logger.error("恩山论坛签到失败: %s", result.get('error'))
 
-            logger.info(f"恩山论坛签到成功: {result}")
-            return {
-                'success': True,
-                'result': result
-            }
-
-        except requests.RequestException as e:
-            error_msg = f"签到失败: {str(e)}"
-            logger.error(error_msg)
-            return {
-                'success': False,
-                'error': error_msg
-            }
+        return result
 
     def get_user_info(self) -> Dict:
         """
-        获取用户信息（可选功能）
+        获取用户信息（尽力而为，失败不影响签到结果）。
+
+        该接口在本站返回的是手机版 HTML 而不是 JSON，两种形态都兼容。
 
         Returns:
-            Dict: 用户信息
+            Dict: {'username': str, 'credits': int, ...}，取不到返回空字典
         """
-        # 这里可以添加获取用户信息的逻辑
-        # 目前返回空字典
-        return {}
+        try:
+            response = self.session.get(
+                PROFILE_API_URL,
+                headers=self._page_headers(referer=INDEX_URL),
+                timeout=20,
+            )
+        except requests.RequestException:
+            return {}
+
+        text = response.text or ''
+        info: Dict[str, Any] = {}
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+
+        if isinstance(payload, dict):
+            username = _find_key(payload, ('username', 'member_username'))
+            if isinstance(username, str) and username.strip():
+                info['username'] = username.strip()
+            credits = _find_key(payload, ('credits', 'credit'))
+            if credits not in (None, ''):
+                info['credits'] = credits
+            return info
+
+        # HTML 兜底：<title>用户名 的个人资料 - 恩山无线论坛 - 手机版</title>
+        match = re.search(r'<title>\s*(.+?)\s*的个人资料', text)
+        if match:
+            info['username'] = match.group(1).strip()
+        return info

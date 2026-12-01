@@ -34,23 +34,26 @@ from notification import send_notification, NotificationSound
 # 导入API模块（当前目录）
 from api import EnshanAPI
 
-# WAF 拦截重试配置（2026-12-01 补丁）
-# 背景：恩山站前置了阿里云 ESA 的 WAF JS 挑战（WAF_NC），上游脚本里针对旧版
-# WAF 的 oo 数组解码已失效，挑战一出现就拿不到 clearance，POST 直接 503。
-# 但实测挑战是时有时无的（2026-07-27 08:34 失败、08:40 同一份 cookies 成功），
-# 所以失败后隔几分钟重试，多次尝试能显著提高成功率。
-MAX_ATTEMPTS = 6          # 总尝试次数（含第一次）
-RETRY_INTERVAL_SECONDS = 300  # 两次尝试间隔 5 分钟
+# 重试配置（2026-12-01 重写）
+# 背景：签到页 erling_qd-sign_in.html 被阿里云 ESA WAF 拦截，返回滑块页导致拿不到
+# formhash，旧版在这里靠"隔 5 分钟重试 6 次"碰运气。现在 formhash 改从未拦截的页面
+# 获取、签到请求也不再走该页面，根因已绕开，重试只用来兜网络抖动/WAF 偶发。
+MAX_ATTEMPTS = 3              # 总尝试次数（含第一次）
+RETRY_INTERVAL_SECONDS = 60   # 两次尝试间隔 60 秒
+# 只有这些归因值得重试；cookie 失效重试多少次都没用
+RETRYABLE_REASONS = ('waf', 'network', 'http', 'unknown')
 RETRYABLE_KEYWORDS = (
     "503", "502", "504", "WAF", "formhash",
     "Timeout", "timed out", "Connection", "连接",
 )
 
 
-def _is_retryable_error(error: str) -> bool:
-    """判断这次失败是否值得重试（WAF 拦截 / 网络抖动才重试，登录过期等不重试）。"""
-    if not error:
-        return False
+def _is_retryable(result: Dict[str, Any]) -> bool:
+    """判断这次失败是否值得重试（WAF 拦截 / 网络抖动才重试，cookie 失效不重试）。"""
+    reason = result.get('reason')
+    if reason:
+        return reason in RETRYABLE_REASONS
+    error = result.get('error') or ''
     return any(k in error for k in RETRYABLE_KEYWORDS)
 
 
@@ -158,7 +161,7 @@ class EnshanSignInManager:
                 logger.error(f"账号 [{account_name}] 第 {attempt} 次签到失败: {error_msg}")
                 if attempt >= MAX_ATTEMPTS:
                     break
-                if not _is_retryable_error(error_msg):
+                if not _is_retryable(result):
                     logger.info(f"账号 [{account_name}] 该错误不可重试，停止尝试")
                     break
                 logger.info(
