@@ -20,6 +20,7 @@ Date: 2025-01-20
 import json
 import logging
 import sys
+import time
 from typing import Dict, Any, List
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,26 @@ from notification import send_notification, NotificationSound
 
 # 导入API模块（当前目录）
 from api import EnshanAPI
+
+# WAF 拦截重试配置（2026-12-01 补丁）
+# 背景：恩山站前置了阿里云 ESA 的 WAF JS 挑战（WAF_NC），上游脚本里针对旧版
+# WAF 的 oo 数组解码已失效，挑战一出现就拿不到 clearance，POST 直接 503。
+# 但实测挑战是时有时无的（2026-07-27 08:34 失败、08:40 同一份 cookies 成功），
+# 所以失败后隔几分钟重试，多次尝试能显著提高成功率。
+MAX_ATTEMPTS = 6          # 总尝试次数（含第一次）
+RETRY_INTERVAL_SECONDS = 300  # 两次尝试间隔 5 分钟
+RETRYABLE_KEYWORDS = (
+    "503", "502", "504", "WAF", "formhash",
+    "Timeout", "timed out", "Connection", "连接",
+)
+
+
+def _is_retryable_error(error: str) -> bool:
+    """判断这次失败是否值得重试（WAF 拦截 / 网络抖动才重试，登录过期等不重试）。"""
+    if not error:
+        return False
+    return any(k in error for k in RETRYABLE_KEYWORDS)
+
 
 # 配置日志
 logging.basicConfig(
@@ -114,19 +135,39 @@ class EnshanSignInManager:
             }
 
         try:
-            # 创建API实例并执行签到
-            api = EnshanAPI(cookies, formhash, user_agent)
-            result = api.sign_in()
+            # 创建API实例并执行签到（失败且可重试时隔几分钟再试，最多 MAX_ATTEMPTS 次）
+            last_result = None
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                try:
+                    api = EnshanAPI(cookies, formhash, user_agent)
+                    result = api.sign_in()
+                except Exception as e:
+                    result = {
+                        'success': False,
+                        'error': f"签到异常: {str(e)}",
+                    }
+                result['account_name'] = account_name
+                result['attempts'] = attempt
+                last_result = result
 
-            # 添加账号名称到结果中
-            result['account_name'] = account_name
+                if result.get('success'):
+                    logger.info(f"账号 [{account_name}] 签到成功 (第 {attempt} 次尝试)")
+                    return result
 
-            if result.get('success'):
-                logger.info(f"账号 [{account_name}] 签到成功")
-            else:
-                logger.error(f"账号 [{account_name}] 签到失败: {result.get('error', '未知错误')}")
+                error_msg = result.get('error', '未知错误')
+                logger.error(f"账号 [{account_name}] 第 {attempt} 次签到失败: {error_msg}")
+                if attempt >= MAX_ATTEMPTS:
+                    break
+                if not _is_retryable_error(error_msg):
+                    logger.info(f"账号 [{account_name}] 该错误不可重试，停止尝试")
+                    break
+                logger.info(
+                    f"账号 [{account_name}] 将在 {RETRY_INTERVAL_SECONDS} 秒后重试 "
+                    f"(第 {attempt + 1}/{MAX_ATTEMPTS} 次)..."
+                )
+                time.sleep(RETRY_INTERVAL_SECONDS)
 
-            return result
+            return last_result
 
         except Exception as e:
             error_msg = f"签到异常: {str(e)}"
