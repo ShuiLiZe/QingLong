@@ -133,19 +133,42 @@ def leave_ad(max_try=4):
     return False
 
 
+COIN_MARKS = ("看视频", "金币收益", "赚金币", "兑换好礼")
+
+
 def go_coin_page():
-    """回到首页并点底部「金币」tab。"""
+    """首页 -> 我的 -> 领现金 -> 金币中心。"""
     launch_app()
     leave_ad()
-    for _ in range(3):
-        if find(tree(), "看视频", "金币收益", "赚金币"):
+    close_popups()
+    for _ in range(4):
+        if find(tree(), *COIN_MARKS):
             return True
-        if tap_text("金币", "金币中心", cls="android.widget.TextView"):
-            time.sleep(3)
-            if find(tree(), "看视频", "赚金币"):
+        # 底部「我的」tab
+        if not find(tree(), "我的", exact=True):
+            tap_text("我的", wait=2.2, exact=True)
+        t = tree()
+        n = find(t, "领现金", "领金币", "金币中心", cls=None)
+        if n:
+            tap(*n["center"])
+            time.sleep(3.0)
+            if find(tree(), *COIN_MARKS):
                 return True
-        time.sleep(1)
+        # 兜底：直接点右上角领现金位置
+        tap(808, 212)
+        time.sleep(2.5)
+        if find(tree(), *COIN_MARKS):
+            return True
+        time.sleep(1.0)
     return False
+
+
+RISK_TEXTS = ("验证码", "安全验证", "拖动滑块", "操作频繁", "账号异常", "环境异常")
+
+
+def risk_hit():
+    t = tree()
+    return bool(find(t, *RISK_TEXTS, exact=False))
 
 
 def close_popups(max_try=3):
@@ -391,12 +414,15 @@ def tap_watch_button():
 def cmd_coin_ads(args):
     """在金币中心循环「看视频 -> 浏览5秒翻倍」，靠金币余额变化判成败。"""
     if not open_coin_center():
-        log("没进入金币中心，退出")
+        log("没进入金币中心，退出（常见原因：被「领0.3元提现卡/去下载」浮层挡住，需人工关一次）")
         return 1
     start = coin_value(tree())
     log("起始金币 {}".format(start))
     ok = fail = 0
     for i in range(1, args.count + 1):
+        if risk_hit():
+            log("检测到风控/验证提示，立即停止")
+            return 2
         before = coin_value(tree())
         if not tap_watch_button():
             log("没有可看的广告了")
