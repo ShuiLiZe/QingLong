@@ -53,6 +53,10 @@ MOD_FLOOR = "music.activeCenter.FloorManagerSvr"
 MOD_ACT_TASK = "music.activeCenter.ActTaskNewSvr"
 MOD_COIN_LOTTERY = "music.actCenter.CoinLotterySvr"
 
+# 星愿赛季默认 seasonID：ListStarWishTask 偶尔回 seasonID=0/空，但那不代表
+# 「本赛季未开放」；ref 版底稿用 `or 7` 兜底，同账号同一天能正常查到券与激励档位。
+DEFAULT_SEASON = 7
+
 COUPON_TASK_TYPE = 502          # 星愿任务里 taskType=502 才是「领礼券」
 COUPON_STATUS_READY = 1         # 礼券可领
 COUPON_STATUS_DONE = 2          # 礼券已领
@@ -228,16 +232,15 @@ class Tasks:
                                    {"source": "renewalplay_station"}))
         season = data.get("seasonID") or data.get("seasonId")
         tasks = [t for t in (data.get("tasks") or []) if isinstance(t, dict)]
-        self.season = season
-        if not season:
-            self.season = None
-            return Result("coupon", name, True, "本赛季未开放（seasonID=0），跳过", skipped=True)
+        # seasonID=0 / 任务列表里没有 502 条目，都不等于「没有券池」。
+        # ref 版实测同一账号同一天能查到 8 张可领券，所以这里不再提前退出，
+        # 直接去查券池（与 ref 版 module_coupon 口径一致）。
+        self.season = season or DEFAULT_SEASON
         coupon_tasks = [t for t in tasks if int(t.get("taskType") or 0) == COUPON_TASK_TYPE]
-        if not coupon_tasks:
-            return Result("coupon", name, True, "本赛季无礼券任务", skipped=True)
 
         info = _data(self.c.signed(MOD_COUPON, "QueryVipRenewCouponInfo", {}))
-        coupons = [c for c in (info.get("couponList") or info.get("coupons") or [])
+        coupons = [c for c in (info.get("couponInfos") or info.get("couponList")
+                               or info.get("coupons") or [])
                    if isinstance(c, dict)]
         if not coupons:
             return Result("coupon", name, True, "暂无礼券可领", skipped=True)
@@ -264,7 +267,10 @@ class Tasks:
                 fail.append(str(exc)[:40])
                 continue
             code = _ret(res)
-            if code in (0, CODE_COUPON_CLAIMED):
+            # ClaimVipRenewCoupon 的 data 里通常没有 retCode/Ret（成功时 _ret 回 None），
+            # 而 signed() 内部已经把外层/业务 code 校验过，能走到这里就是成功。
+            # 以前把 None 当失败，会误报「领取失败」并反复重试同一张券。
+            if code in (0, CODE_COUPON_CLAIMED, None):
                 title = clean_nick(item.get("couponName") or item.get("name") or "")
                 claimed.append(title or str(coupon_id))
             else:
@@ -286,10 +292,16 @@ class Tasks:
             season = _data(self.c.signed(MOD_STAR, "ListStarWishTask",
                                          {"source": "renewalplay_station"})).get("seasonID")
             self.season = season
-        if not season:
-            return Result("incentives", name, True, "本赛季未开放（seasonID=0），跳过", skipped=True)
+        # seasonID 为空/0 只说明任务列表没带赛季号，不能直接判「本赛季未开放」。
+        # 回退到默认赛季先查一次，只有 GetIncentives 本身失败才跳过（与 ref 版口径一致）。
+        season = season or DEFAULT_SEASON
 
-        data = _data(self.c.signed(MOD_STAR_LOTTERY, "GetIncentives", {"seasonID": season}))
+        try:
+            data = _data(self.c.signed(MOD_STAR_LOTTERY, "GetIncentives", {"seasonID": season}))
+        except Exception as exc:                       # noqa: BLE001 seasonID 不匹配/接口异常
+            return Result("incentives", name, True,
+                          "旅程激励查询失败（seasonID={}）：{}，跳过".format(season, str(exc)[:60]),
+                          skipped=True)
         items = [i for i in (data.get("incentives") or data.get("list") or [])
                  if isinstance(i, dict)]
         if not items:

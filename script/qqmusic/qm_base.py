@@ -175,6 +175,10 @@ class Logger:
         print(line, flush=True)
         self._file(line)
 
+    def warn(self, msg: str, tag: str = "警告") -> None:
+        """qm_app 等模块按 log.warn(...) 调用；Logger 是 __call__ 风格，这里补个别名。"""
+        self(tag, msg)
+
     def _file(self, line: str) -> None:
         if not self.log_file:
             return
@@ -194,6 +198,9 @@ class SilentLog:
         pass
 
     def raw(self, tag: str, raw: str) -> None:
+        pass
+
+    def warn(self, msg: str, tag: str = "警告") -> None:
         pass
 
 
