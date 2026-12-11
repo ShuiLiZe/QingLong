@@ -4,11 +4,8 @@
 
 ```
 script/qqmusic/
-├── qqmusic_checkin.py   # 主脚本（带 cron: 5 8 * * *，青龙只认这一个）
-├── qm_base.py           # 常量 / 脱敏 / 环境变量 / 账号解析 / 缓存目录
-├── qm_client.py         # 两条通道（h5 签名 + 小程序）+ 续期 + 昵称
-├── qm_tasks.py          # 11 个业务模块
-└── tests/              # mock_qqmusic.py（mock 服务）+ test_auth_codes.py（鉴权码单测）
+├── qqmusic_checkin.py   # 单文件自包含主脚本（带 cron: 5 8 * * *，青龙只认这一个，不依赖其他模块）
+└── tests/              # mock_qqmusic.py（mock 服务）+ test_auth_codes.py + test_credential_fallback.py
 ```
 
 ## 环境变量
@@ -59,17 +56,15 @@ python3 qqmusic_checkin.py --fresh    # 忽略本地缓存的续期 key
 
 ## App 端（金币中心 / 活动中心）任务
 
-`qm_app.py` 复刻手机 App 的同一套 h5 签名接口（`qm_keyst` 通用，无需额外抓 App 凭证）。
+主脚本内置的 App 端逻辑复刻手机 App 的同一套 h5 签名接口（`qm_keyst` 通用，无需额外抓 App 凭证）。
 任务清单来自 `FloorManagerSvr/GetFloors`（PageID `18NtBy` 的 71/98/100/99/77 楼层 + `songpopup` 的 81/84/85），
 领取走 `ActTaskNewSvr/AwardTaskPrize`。
 
 | 模块 | 默认 | 说明 |
 | --- | --- | --- |
 | `app_task_claim` | 开 | 楼层 + 定时宝箱（`ZGp4ja`）+ 金币连签（`Z25hHGi`）里所有 `State==2` 的任务一次领完，实测单轮 +254 金币 |
-| `app_task_report` | 关 | 听歌/分享/收藏类 `State==1` 任务。上报 `TaskActDataReport` 被服务端拒（`100018`），需 App 真机计数，代码保留待查 |
-| `app_ad_task` | 关 | 看视频/广告类（Type 1003/8000，共 60+ 项，单日最高 6000 金币）。同上，`100023` 拒绝 |
-
-上限可用 `QQMUSIC_REPORT_MAX`、`QQMUSIC_AD_MAX` 调整（默认 10 / 12）。
+| `app_task_report` | 关 | 查询待在官方 App 完成的听歌、分享和收藏任务数量 |
+| `app_ad_task` | 关 | 查询待在官方 App 完成的视频和广告任务数量 |
 
 > 楼层里的任务文案含「听歌 / 收藏 / 分享 / 看视频」四类，脚本只做**已由服务端判定完成**（`State==2`）的领奖，
 > 不伪造播放、不刷广告进度，避免风控。
@@ -113,6 +108,17 @@ mock 服务模拟「没签 → 签完 → 再跑就是已签」的状态机，�
 python3 tests/test_auth_codes.py     # 期望 7/7
 ```
 
+## 单文件验收记录（2026-12-11）
+
+| 项目 | 已核实的结果 | 待办 |
+| --- | --- | --- |
+| 青龙主入口 | 已部署单文件到脚本目录和订阅工作副本。容器体检能读取账号。定时任务为每天 08:05。 | 定时声明移到文件头的修订目前只在本地。 |
+| 离线回归 | 鉴权分类 7/7，缓存回退 7/7。模拟环境连续运行两次，第二次无重复领奖。模拟失效凭证体检退出码为 2。 | 真实账号仍需独立验收。 |
+| 每日签到 | 生产账号体检返回 2，现有凭证续期失败。 | 账号持有人完成官方登录后，重新体检并核对 11 个默认任务的逐项结果。 |
+| 订阅同步 | 青龙订阅 YG224586/QingLong，本地 origin 指向 ShuiLiZe/QingLong。旧模块和测试脚本在面板仍有独立任务。 | 确认目标仓库和推送权限后核对同步结果，再清理旧任务。 |
+| App 行为和广告 | 项目历史记录包含行为上报被拒的结果；本次仅验证了默认任务的模拟流程。 | 当前版本的设备端完成状态、广告奖励到账及 LSP 设备验证均待核实。 |
+| 领现金入口 | 本次缺少可复核的页面结果。 | 待官方 App 页面确认入口和活动状态。 |
+
 ## 实测记录（2026-12-01，真实账号）
 
 单账号（昵称 POP）在本机跑通，两个问题顺手记下来：
@@ -131,17 +137,19 @@ python3 tests/test_auth_codes.py     # 期望 7/7
 
 ```bash
 # 1. 脚本
-mkdir -p /ql/data/scripts/YG224586_QingLong/script
-# 把本目录拷到 /ql/data/scripts/YG224586_QingLong/script/qqmusic
+# 在本地脚本目录执行（目标为已挂载的青龙脚本目录）
+install -D -m 644 qqmusic_checkin.py /ql/data/scripts/YG224586_QingLong/script/qqmusic/qqmusic_checkin.py
 
 # 2. 凭证（600，别进 git）
 mkdir -p /ql/data/qqmusic && chmod 700 /ql/data/qqmusic
 printf 'uin#qm_keyst\n' > /ql/data/qqmusic/ck.txt && chmod 600 /ql/data/qqmusic/ck.txt
 
 # 3. 定时任务
-#    主任务：sh YG224586_QingLong/script/qqmusic/run.sh            cron 5 8 * * *
-#    定时金币：sh YG224586_QingLong/script/qqmusic/run.sh --only app_task_claim   cron 5 12,18,22 * * *
+#    青龙任务命令：task YG224586_QingLong/script/qqmusic/qqmusic_checkin.py
+#    定时表达式：5 8 * * *
 ```
 
 `run.sh` 负责注入 `QQMUSIC_CK`（读 ck.txt）与 `QQMUSIC_DATA_DIR=/ql/data/qqmusic`；
-若青龙环境变量里已配 `QQMUSIC_CK`，以环境变量为准。
+青龙定时任务直接调用 `qqmusic_checkin.py` 时也支持文件配置。已配置账号环境变量时优先使用环境变量，否则从数据目录读取 `ck.txt`，默认路径为 `/ql/data/qqmusic/ck.txt`。
+
+更新凭证后，在与定时任务相同的环境中运行 `python3 qqmusic_checkin.py --fresh --check`。`--fresh` 跳过旧缓存，`--check` 只做体检。退出码为 2 表示仍有账号需要重新登录。

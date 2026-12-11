@@ -14,8 +14,7 @@ if hasattr(sys.stdout, "reconfigure"):          # Windows 控制台默认 GBK，
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from qm_base import Account, SilentLog                     # noqa: E402
-from qm_client import LoginExpired, QMClient, QMError      # noqa: E402
+from qqmusic_checkin import Account, SilentLog, LoginExpired, QMClient, QMError  # noqa: E402
 
 
 def make_client(payload_text: str, retry: int = 0):
