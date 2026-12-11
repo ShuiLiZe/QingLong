@@ -5,7 +5,7 @@
 ```
 script/qqmusic/
 ├── qqmusic_checkin.py   # 单文件自包含主脚本（带 cron: 5 8 * * *，青龙只认这一个，不依赖其他模块）
-└── tests/              # mock_qqmusic.py（mock 服务）+ test_auth_codes.py + test_credential_fallback.py
+└── tests/              # mock_qqmusic.py.test（mock 服务）+ test_auth_codes.py.test + test_credential_fallback.py.test
 ```
 
 ## 环境变量
@@ -92,7 +92,7 @@ python3 qqmusic_checkin.py --fresh    # 忽略本地缓存的续期 key
 ## 本地测试（没真凭证也能跑）
 
 ```bash
-python3 tests/mock_qqmusic.py 8899 &
+python3 tests/mock_qqmusic.py.test 8899 &
 QQMUSIC_API_SIGNED=http://127.0.0.1:8899/cgi-bin/musics.fcg \
 QQMUSIC_API_MINA=http://127.0.0.1:8899/cgi-bin/musicu.fcg \
 QQMUSIC_DATA_DIR=/tmp/qqtest QQMUSIC_FAST=1 QQMUSIC_PUSH=0 \
@@ -105,7 +105,7 @@ mock 服务模拟「没签 → 签完 → 再跑就是已签」的状态机，�
 鉴权码分类单测（不联网，纯桩）：
 
 ```bash
-python3 tests/test_auth_codes.py     # 期望 7/7
+python3 tests/test_auth_codes.py.test     # 期望 7/7
 ```
 
 ## 单文件验收记录（2026-12-11）

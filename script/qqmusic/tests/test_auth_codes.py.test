@@ -2,7 +2,7 @@
 """鉴权码分类单测：2000 / 1000 必须变成 LoginExpired，业务码不能被误判成掉登录。
 
 不联网：把 QMClient._open 换成返回固定 JSON 的桩。
-    python3 tests/test_auth_codes.py
+    python3 tests/test_auth_codes.py.test
 """
 
 import json

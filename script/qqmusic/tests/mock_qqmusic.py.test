@@ -7,7 +7,7 @@
 把 qqmusic_checkin.py 的全链路（多账号、模块隔离、code 2000、脱敏）跑一遍。
 
 启动
-    python tests/mock_qqmusic.py 8899
+    python tests/mock_qqmusic.py.test 8899
     QQMUSIC_API_SIGNED=http://127.0.0.1:8899/cgi-bin/musics.fcg \
     QQMUSIC_API_MINA=http://127.0.0.1:8899/cgi-bin/musicu.fcg \
     QQMUSIC_CK='123456789#Q_H_L_MOCKKEY0000' QQMUSIC_FAST=1 \
