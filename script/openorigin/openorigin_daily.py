@@ -3,14 +3,16 @@
 # cron: 15 8 * * *
 # new Env('OpenOrigin 每日任务');
 """青龙依赖 requests，从环境变量 OPENORIGIN_COOKIE 读取本站登录 Cookie。
-默认执行每日访问和签到，并显示账户页的在线和阅读进度。
+默认执行每日访问、签到和帖子访问，并从账户页复核在线时长和阅读奖励。
 --check-only 只查询。本机可单独使用 --ego 模式。
 """
 import argparse
 import os
 import re
 import shutil
+import secrets
 import sys
+from time import monotonic, sleep
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
@@ -45,6 +47,8 @@ class SitePage(HTMLParser):
         self.form = None
         self.stack = []
         self.tasks = {}
+        self.posts = []
+        self.reading_id = ''
         self.feed(markup)
         self.close()
 
@@ -58,6 +62,13 @@ class SitePage(HTMLParser):
             self.widget = True
             self.visit |= a.get('data-growth-visit') == '1'
             self.signed |= a.get('data-checkin-signed') == '1'
+        if tag == 'a' and 'data-topic-link' in a:
+            path = a.get('href') or ''
+            path = path.removeprefix(SITE) if path.startswith(SITE + '/') else path
+            if re.fullmatch(r'/msg\?id=[1-9][0-9]*', path):
+                self.posts.append(path)
+        if 'data-xp-reading' in a:
+            self.reading_id = a.get('data-xp-reading') or ''
         if tag == 'form':
             self.form = {}
         if tag == 'input' and self.form is not None:
@@ -157,10 +168,88 @@ def read_progress(session):
     return result
 
 
-def report(progress):
+def report(progress, previous=None):
     for kind, label in NAMES.items():
         row = progress[kind]
+        if previous is not None and previous.get(kind) == row:
+            continue
         print(f'{label}：{row.count}/{row.goal} {UNITS[kind]}，已得 {row.earned}/{row.limit} O币', flush=True)
+
+
+POLL_INTERVAL = 22
+POLL_REFRESH = 45
+
+
+def reading_targets(session, wanted):
+    targets = []
+    seen = set()
+    for number in range(1, 101):
+        if len(targets) >= wanted:
+            break
+        listing = read_page(session, f'/?view=list&url={number}')
+        fresh = [path for path in listing.posts if path not in seen]
+        if not fresh:
+            break
+        for path in fresh:
+            seen.add(path)
+            page = read_page(session, path)
+            if not page.csrf:
+                raise ValueError('帖子页面缺少会话标记，请检查登录状态。')
+            if page.reading_id:
+                targets.append(page.reading_id)
+            if len(targets) >= wanted:
+                break
+    return targets
+
+
+def poll_state(session, csrf, stream, seq, topic, reset, read_reset):
+    fields = {'_csrf': csrf, 'action': 'poll_state', 'stream': stream,
+              'seq': str(seq), 'topic_id': topic, 'reset': reset, 'read_reset': read_reset}
+    response = session.post(SITE + '/actions/community',
+                            files={name: (None, value) for name, value in fields.items()},
+                            headers={'Origin': SITE, 'Referer': SITE + '/',
+                                     'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'},
+                            timeout=TIMEOUT, allow_redirects=False)
+    if response.is_redirect or response.status_code in (401, 403):
+        raise ValueError('站点要求重新登录或拒绝访问，请检查本站会话。')
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict) or result.get('error'):
+        raise ValueError('站点未确认在线计时。')
+    return result
+
+
+def collect_tasks(session, progress, deadline):
+    csrf = homepage(session).csrf
+    stream = secrets.token_hex(16)
+    wanted = max(progress['read'].goal, 1)
+    targets = reading_targets(session, wanted + 5)
+    if progress['read'].count < progress['read'].goal and not targets:
+        raise ValueError('公开列表中没有可浏览的帖子。')
+    seq = 0
+    position = 0
+    previous = None
+    refreshed = monotonic()
+    while monotonic() < deadline:
+        reading = progress['read'].count < progress['read'].goal and targets
+        topic = targets[position % len(targets)] if reading else '0'
+        read_reset = '1' if topic != previous else '0'
+        poll_state(session, csrf, stream, seq, topic, '1' if seq == 0 else '0', read_reset)
+        seq += 1
+        previous = topic
+        if monotonic() - refreshed >= POLL_REFRESH:
+            before = progress
+            progress = read_progress(session)
+            report(progress, before)
+            if reading and progress['read'].count > before['read'].count:
+                position += 1
+            refreshed = monotonic()
+            if all(row.complete for row in progress.values()):
+                break
+        wait_left = deadline - monotonic()
+        if wait_left <= 0:
+            break
+        sleep(min(POLL_INTERVAL, wait_left))
 
 
 EGO_SCRIPT = r'''
@@ -306,12 +395,23 @@ def main():
             raise ValueError('OPENORIGIN_COOKIE 没有可用的 Cookie。')
         if args.check_only:
             print('今日签到：' + ('已签到' if homepage(session).signed else '未签到'), flush=True)
-        else:
-            checkin(session)
+            report(read_progress(session))
+            return
+        checkin(session)
         progress = read_progress(session)
         report(progress)
         if not all(row.complete for row in progress.values()):
-            print('在线和阅读为站点当前进度，请在站内完成剩余部分。', flush=True)
+            try:
+                collect_tasks(session, progress, monotonic() + args.wait_minutes * 60)
+            except ValueError as exc:
+                print('计时中止：' + str(exc), flush=True)
+        final = read_progress(session)
+        report(final)
+        pending = '、'.join(NAMES[k] for k, row in final.items() if not row.complete)
+        if pending:
+            print('未完成：' + pending + '；进度已按账户页核对。', flush=True)
+        else:
+            print('复核完成：在线与阅读任务及其奖励均已达标。', flush=True)
 
 
 if __name__ == '__main__':
