@@ -15,3 +15,8 @@
 - `enshanUA`（可选）：自定义 User-Agent，不填用默认桌面 Chrome UA。
 - 定时规则建议：`30 8 * * *`。
 - 推送：自动调用青龙自带 `notify.py`，所有账号跑完汇总推送一次。
+
+## 根目录单文件任务
+
+- `QQ音乐签到.py` 每天 08:05 执行，读取 `QQMUSIC_CK` 或 `/ql/data/qqmusic/ck.txt`。用 `--check` 体检。Windows 设备工具使用 `device` 和 `device-daily` 子命令，分别支持 `--help`。
+- `O站每日任务.py` 每天 08:15 执行，读取 `OPENORIGIN_COOKIE`。用 `--check-only` 查看进度。
