@@ -1961,49 +1961,62 @@ class AppTasks(object):
         return ret, coins, d
 
     def _claim_ready(self, tasks, name, check_only):
+        tasks = self._unique_tasks(tasks)
+        ready = [task for task in tasks if self._is_ready(task)]
         res = Result("app_task_claim", name, True, "")
-        ready = [t for t in tasks
-                 if int(t.get("State") or 0) == 2
-                 and any(tp == 12 and v > 0 for tp, v in _prizes(t))]
         if not ready:
+            pending = sum(task.get("State") in (1, "1") for task in tasks)
             res.skipped = "无可领任务"
-            res.detail = "今日任务已领完（共 {} 个任务）".format(len(tasks))
+            res.detail = "查询返回 {} 条任务，其中可领金币奖励 0 项，待做 {} 条".format(len(tasks), pending)
             return res
         if check_only:
-            res.ok = True
             res.skipped = "体检"
-            res.detail = "{} 个可领：{}".format(len(ready), "、".join(_app_task_label(t) for t in ready[:12]))
+            labels = "、".join(str(_app_task_label(task)) for task in ready[:12])
+            res.detail = "{} 个可领：{}".format(len(ready), labels)
             return res
-        done, coins, fails = [], 0, []
+        done, fails = [], []
+        already_claimed = 0
+        app_only = 0
         for task in ready:
-            act = task.get("_actID") or "Z1NRf2o"
+            act, task_id = task["_actID"], task["ID"]
             try:
-                ret, gain, _ = self._award(act, task.get("ID"))
+                ret, gain, _ = self._award(act, task_id)
             except Exception as exc:
-                fails.append("{}:{}".format(task.get("ID"), redact(str(exc))))
+                code = str(getattr(exc, "code", "") or "")
+                if code == "109999" or "109999" in str(exc):
+                    # 服务端要求 App 内领取（如定时宝箱），脚本拿不到，属预期
+                    app_only += 1
+                    continue
+                fails.append("{}/{}：{}".format(act, task_id, redact(str(exc))))
                 continue
             if ret == 0:
-                coins += gain
-                done.append(_app_task_label(task) if gain else (task.get("Name") or task.get("ID")))
+                res.coins += gain
+                done.append(str(task.get("Name") or task_id))
             elif ret in (100004, 14816772):
-                continue  # 已领过，幂等跳过
+                already_claimed += 1
+            elif str(ret) == "109999":
+                app_only += 1
             else:
-                fails.append("{} ret={}".format(task.get("ID"), ret))
+                fails.append("{}/{} ret={}".format(act, task_id, ret))
             sleep(random.uniform(0.6, 1.4))
-        if coins:
-            res.coins = coins
         if done:
-            res.ok = True
             res.detail = "领取 {} 项：{}".format(len(done), "、".join(done[:12]))
+            if res.coins:
+                res.detail += "（合计 +{} 金币）".format(res.coins)
+        if already_claimed:
+            detail = "{} 项已领取".format(already_claimed)
+            res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
+        if app_only:
+            detail = "{} 项需在 App 内领取".format(app_only)
+            res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
+            res.skipped = "需 App 领取"
         if fails:
-            res.ok = bool(done)
-            tail = "；失败 {} 项（{}）".format(len(fails), "、".join(fails[:4]))
-            res.detail = (res.detail or "未领到奖励") + tail
+            res.ok = False
+            detail = "领取失败 {} 项（{}）".format(len(fails), "、".join(fails[:4]))
+            res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
         elif not done:
             res.skipped = "无新增"
-            res.detail = "接口未返回可领奖励"
-        if coins:
-            res.detail = (res.detail or "") + "（合计 +{} 金币）".format(coins)
+            res.detail += "，无新增奖励"
         return res
 
     # ---------------- 模块 ----------------
