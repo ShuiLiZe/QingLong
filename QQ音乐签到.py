@@ -20,10 +20,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import argparse
 import sys
 import time
-import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -73,6 +71,7 @@ CODE_COUPON_CLAIMED = 14816772       # 星愿礼券：今日已领
 CODE_COIN_TASK_CLAIMED = 100004      # 金币中心：奖励已领过（重复领时的正常回包）
 CODE_LOGIN_EXPIRED = 2000            # 登录态失效
 CODE_AUTH_INVALID = 1000             # 凭证本身不合法（内核鉴权失败，非业务错误）
+CODE_FAN_SINGER_NOT_FOLLOWED = 44005  # 勋章页面业务码：当前未关注歌手
 
 SENSITIVE_RE = re.compile(r"Q_H_L_[A-Za-z0-9_\-=+/]{6,}")
 UIN_RE = re.compile(r"\buin=o?(\d{5,12})")
@@ -80,6 +79,8 @@ NICK_RE = re.compile(r"[\x00-\x1f]")
 
 # 模块开关：默认全开，coin_lottery_draw 消耗金币所以默认关
 DEFAULT_MODULES = {
+    "fan_tasks": False,          # 按需查询所有歌手的任务进度
+    "fan_guard": True,           # 已拥有的乐迷勋章每日守护
     "task_center_sign": True,    # 任务中心每日签到（成长值）
     "vip_sign": True,            # 福利站每日签到
     "coupon": True,              # 星愿礼券
@@ -97,6 +98,8 @@ DEFAULT_MODULES = {
 }
 
 MODULE_LABELS = {
+    "fan_guard": "乐迷每日守护",
+    "fan_tasks": "乐迷任务进度",
     "task_center_sign": "任务中心签到",
     "vip_sign": "福利站签到",
     "coupon": "星愿礼券",
@@ -111,6 +114,12 @@ MODULE_LABELS = {
     "app_task_claim": "App任务领奖",
     "app_task_report": "App行为任务",
     "app_ad_task": "App看视频任务",
+}
+
+# 尽力而为模块：失败只记「警告」，不把整号判失败（避免青龙误报警）
+# 这些是额外福利（礼券/好礼/抽奖/里程碑/旅程），有就领、没有或需资格就跳过。
+OPTIONAL_MODULES = {
+    "coupon", "incentives", "month_milestone", "monthly_gift", "vip_lottery",
 }
 
 
@@ -1078,6 +1087,8 @@ def _dig_int(data, keys, default=0) -> int:
     """在浅层 + data.Info 里找第一个整数字段（各接口命名不统一）。"""
     pools = [data or {}, (data or {}).get("Info") or {}, (data or {}).get("info") or {}]
     for pool in pools:
+        if not isinstance(pool, dict):
+            continue
         for key in keys:
             if key in pool:
                 try:
@@ -1130,6 +1141,106 @@ class Tasks:
         self.season = None
         self.signed_days = 0
         self.season_score = 0
+
+    def _fan_medals(self):
+        service = "music.medalHall.MedalHallHomepageSrv"
+        header = _data(self.c.signed(service, "GetHomepageHeader", {
+            "EncUin": "", "IsQueryTabDetail": True, "TabID": 2, "SupportCardStyle": True,
+        }))
+        modules = (header.get("TabInfo") or {}).get("ModuleList")
+        if not isinstance(modules, list):
+            raise QMError("勋章首页缺少乐迷列表")
+        medals = {}
+        for module in modules:
+            page = module
+            cursor_info = module.get("Style") or {}
+            visited = set()
+            while True:
+                for medal in page.get("MedalList") or []:
+                    mid = medal.get("MedalID")
+                    if mid and str(medal.get("SubType")) == "201":
+                        medals[str(mid)] = medal.get("Name") or str(mid)
+                if not cursor_info.get("HasNext"):
+                    break
+                cursor = cursor_info.get("LastPos")
+                if not cursor or cursor in visited:
+                    raise QMError("乐迷勋章分页位置无效")
+                visited.add(cursor)
+                page = _data(self.c.signed(service, "GetModuleDetail", {
+                    "EncUin": header.get("EncUin", ""), "ModuleID": module["ModuleID"],
+                    "PageSize": 20, "LastPos": cursor, "SupportCardStyle": True,
+                }))
+                if not isinstance(page.get("MedalList"), list):
+                    raise QMError("乐迷勋章分页缺少列表")
+                cursor_info = page
+        return medals
+
+    def fan_tasks(self, check_only: bool = False) -> Result:
+        key = "fan_tasks"
+        medals = self._fan_medals()
+        labels = {"0": "默认", "1": "可操作", "2": "已完成", "3": "隐藏", "4": "已结束"}
+        counts = {}
+        failed = 0
+        for mid, singer in medals.items():
+            try:
+                data = _data(self.c.signed("music.medalHall.MedalTaskSrv", "GetTaskList",
+                                           {"From": 1, "MedalID": mid}))
+                groups = data.get("Detail")
+                if not isinstance(groups, list) or any(not isinstance(g, dict) or
+                        not isinstance(g.get("TaskList"), list) for g in groups):
+                    raise QMError("乐迷任务列表格式异常")
+                for group in groups:
+                    for task in group["TaskList"]:
+                        state = str(task.get("Status"))
+                        label = labels.get(state, "未知状态 " + state)
+                        counts[label] = counts.get(label, 0) + 1
+                        if state == "1":
+                            self.log("乐迷任务", "{} · {} · {}".format(
+                                singer, task.get("Title"), task.get("BtnName") or label))
+            except LoginExpired:
+                raise
+            except QMError as exc:
+                self.log("乐迷任务", "{}：{}".format(singer, redact(exc)[:100]))
+                failed += 1
+        detail = "已查询 {}/{} 枚，任务 {} 条".format(len(medals) - failed, len(medals), sum(counts.values()))
+        if counts:
+            detail += "（{}）".format("、".join("{} {}".format(k, v) for k, v in counts.items()))
+        return Result(key, MODULE_LABELS[key], not failed, detail, skipped=not failed)
+
+    def fan_guard(self, check_only: bool = False) -> Result:
+        key = "fan_guard"
+        service = "music.medalHall.MedalSignInSrv"
+        medals = self._fan_medals()
+        done = pending = signed = unfollowed = failed = 0
+        for mid, singer in medals.items():
+            param = {"MedalID": mid}
+            try:
+                detail = _data(self.c.signed(service, "GetSignInDetailPage", param))
+                state = str(detail.get("HasSignIn"))
+                if state == "1":
+                    done += 1
+                elif state != "0":
+                    raise QMError("无法确认守护状态")
+                elif check_only:
+                    pending += 1
+                else:
+                    self.c.signed(service, "SignIn", dict(param, NeedMedalFanValue=1, SignInMode=1))
+                    after = _data(self.c.signed(service, "GetSignInDetailPage", param))
+                    if str(after.get("HasSignIn")) != "1":
+                        raise QMError("提交后仍未确认守护")
+                    signed += 1
+            except LoginExpired:
+                raise
+            except QMError as exc:
+                if exc.code == CODE_FAN_SINGER_NOT_FOLLOWED:
+                    unfollowed += 1
+                    self.log("乐迷守护", "{}：未关注，跳过守护".format(singer))
+                    continue
+                self.log("乐迷守护", "{}：{}".format(singer, redact(exc)[:100]))
+                failed += 1
+        detail = "共 {} 枚，已守护 {}，本次守护 {}，待守护 {}，未关注 {}，失败 {}".format(
+            len(medals), done, signed, pending, unfollowed, failed)
+        return Result(key, MODULE_LABELS[key], not failed, detail, skipped=not signed and not failed)
 
     # -- 1. 任务中心每日签到 -------------------------------------------------
     def task_center_sign(self, check_only: bool = False) -> Result:
@@ -1386,7 +1497,7 @@ class Tasks:
                 data2 = _data(self.c.signed(MOD_MONTH_GIFT,
                                             "ReceiveVipRenewalMonthlyGift", param))
             except Exception as exc:                       # noqa: BLE001 单池失败不影响其它池
-                fail.append("{}（{}）".format(title, str(exc)[:30]))
+                fail.append("{}（{}）".format(title, redact(str(exc))[:80]))
                 continue
             code = _ret(data2)
             if code in (0, None):
@@ -1484,23 +1595,41 @@ class Tasks:
             return Result("coin_sign", name, True,
                           "{}，另有 {} 个奖励待领".format(detail, len(claimable)), skipped=True)
 
-        got, coins = 0, 0
-        for task in claimable[:5]:
+        got, coins, already, fails = 0, 0, 0, 0
+        seen = set()
+        for task in claimable:
             task_id = _task_id(task)
             if not task_id:
+                fails += 1
                 continue
-            res = _data(self.c.mina(MOD_COIN_SIGN, "AwardPrize",
-                                    {"ActID": act, "ScenesID": scene, "TaskID": task_id}))
-            code = int(res.get("retCode") if res.get("retCode") is not None else 0)
-            if code in (0, CODE_COIN_TASK_CLAIMED):
+            identity = str(task_id)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            try:
+                node = self.c.mina(MOD_COIN_SIGN, "AwardPrize",
+                                   {"ActID": act, "ScenesID": scene, "TaskID": task_id})
+            except Exception:                      # noqa: BLE001 单个失败继续
+                fails += 1
+                continue
+            code = _app_ret(node) if isinstance(node, dict) and str(node.get("code", 0)) == "0" else None
+            if code == CODE_COIN_TASK_CLAIMED:
+                already += 1
+            elif code == 0:
                 got += 1
-                coins += _dig_int(res, ("awardValue", "RewardGold", "coinNum", "coin"), 0)
+                coins += _dig_int(_app_data(node), ("awardValue", "RewardGold", "coinNum", "coin"), 0)
+            else:
+                fails += 1
             sleep(0.5)
         if got:
             detail += "，领 {} 个奖励".format(got)
         if coins:
             detail += " +{} 金币".format(coins)
-        return Result("coin_sign", name, True, detail, coins=coins, skipped=signed and not got)
+        if already:
+            detail += "，{} 个此前已领".format(already)
+        if fails:
+            detail += "，{} 个领取失败".format(fails)
+        return Result("coin_sign", name, not fails, detail, coins=coins, skipped=signed and not got and not fails)
 
     # -- 9. 金币抽奖活动签到（附属签到） -------------------------------------
     def coin_lottery_sign(self, check_only: bool = False) -> Result:
@@ -1763,9 +1892,9 @@ FLOOR_PAGES = (
     ("songpopup", [81, 84, 85]),
 )
 
-TIMER_MODULE_ID = "ZGp4ja"
 APP_TASK_ACT_ID = "Z1NRf2o"
-COIN_SIGN_ACT_ID = "Z25hHGi"
+TIMER_MODULE_ID = "ZGp4ja"
+APP_COIN_SIGN_ACT_ID = "Z25hHGi"
 COIN_SIGN_SCENE = "2"
 
 # 行为类任务（需要「做过动作」才 State=2）：听歌时长 / 分享 / 收藏
@@ -1782,10 +1911,12 @@ def _app_ret(node):
     d = _app_data(node)
     for k in ("retCode", "Ret", "ret"):
         if k in d:
-            try:
-                return int(d[k])
-            except (TypeError, ValueError):
-                pass
+            value = d[k]
+            if type(value) is int:
+                return value
+            if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,16}", value.strip()):
+                return int(value)
+            return None
     return None
 
 
@@ -1830,12 +1961,15 @@ def _parse_floor_tasks(floors):
             mod = conf.get("ActTaskModule") if isinstance(conf, dict) else None
             if not isinstance(mod, dict):
                 continue
-            act_id = conf.get("ActID") or "Z1NRf2o"
-            for task in mod.get("TaskList") or []:
+            task_list = mod.get("TaskList")
+            if not isinstance(task_list, list):
+                continue
+            act_id = conf.get("ActID") or mod.get("ActID") or APP_TASK_ACT_ID
+            for task in task_list:
                 if not isinstance(task, dict):
                     continue
                 task = dict(task)
-                task["_actID"] = task.get("_actID") or act_id
+                task["_actID"] = task.get("_actID") or task.get("ActID") or act_id
                 task["_floor"] = title
                 tasks.append(task)
     return tasks
@@ -1897,26 +2031,14 @@ class AppTasks(object):
                 by_identity[identity] = dict(task, _actID=act)
         return list(by_identity.values())
 
-    @staticmethod
-    def _with_query_status(result, failures, total_sources):
-        if failures:
-            result.ok = False
-            result.skipped = False
-            names = "、".join(failures)
-            if len(failures) == total_sources:
-                result.detail = "查询失败（{}）".format(names)
-            else:
-                result.detail = "部分查询失败（{}）；已查询来源：{}".format(names, result.detail)
-        return result
-
     def _floors(self, page, ids):
         node = self.c.signed(MOD_FLOOR, "GetFloors", {
             "Release": 1, "PageID": page, "PersonalityMode": 1, "FloorIDs": ids,
         }, comm_extra=APP_COIN_COMM)
-        d = _app_data(node)
-        if node.get("code") not in (0, None) and not d:
-            raise RuntimeError("GetFloors({}) 失败 code={}".format(page, node.get("code")))
-        return d.get("Floors") or []
+        floors = self._query_data(node).get("Floors")
+        if not isinstance(floors, list):
+            raise ValueError("响应缺少 Floors 列表")
+        return _parse_floor_tasks(floors)
 
     def tasks(self):
         if self._cache is None:
@@ -1930,20 +2052,28 @@ class AppTasks(object):
 
     def _timer_tasks(self):
         node = self.c.signed(MOD_ACT_TASK, "GetTaskModules", {
-            "actID": "Z1NRf2o", "taskModuleIDs": [TIMER_MODULE_ID],
+            "actID": APP_TASK_ACT_ID, "taskModuleIDs": [TIMER_MODULE_ID],
         }, comm_extra=APP_TASK_COMM)
-        d = _app_data(node)
-        mods = d.get("taskModules") or {}
+        mods = self._query_data(node).get("taskModules")
         mod = mods.get(TIMER_MODULE_ID) if isinstance(mods, dict) else None
-        return list((mod or {}).get("TaskList") or [])
+        if not isinstance(mod, dict) or not isinstance(mod.get("TaskList"), list):
+            raise ValueError("定时宝箱响应缺少 TaskList 列表")
+        return mod["TaskList"]
 
     def _coin_sign_tasks(self):
         node = self.c.signed(MOD_COIN_SIGN, "GetSignInTaskList", {
-            "ActID": COIN_SIGN_ACT_ID, "ScenesID": COIN_SIGN_SCENE,
+            "ActID": APP_COIN_SIGN_ACT_ID, "ScenesID": COIN_SIGN_SCENE,
         }, comm_extra=APP_COIN_COMM)
-        d = _app_data(node)
-        info = d.get("Info") or {}
-        return list(info.get("TaskList") or d.get("TaskList") or [])
+        data = self._query_data(node)
+        info = data.get("Info")
+        if isinstance(info, dict) and isinstance(info.get("TaskList"), list):
+            return self._unique_tasks(info["TaskList"], info.get("ActID") or APP_COIN_SIGN_ACT_ID)
+        if isinstance(data.get("TaskList"), list):
+            return self._unique_tasks(data["TaskList"], data.get("ActID") or APP_COIN_SIGN_ACT_ID)
+        if isinstance(data.get("TaskListInfo"), dict):
+            # ContinueTaskList 由 coin_sign 的 AwardPrize 领取。
+            return []
+        raise ValueError("金币连签响应缺少任务列表")
 
     # ---------------- 动作 ----------------
 
@@ -1951,6 +2081,8 @@ class AppTasks(object):
         node = self.c.signed(MOD_ACT_TASK, "AwardTaskPrize", {
             "actID": act_id, "TaskID": task_id,
         }, comm_extra=APP_TASK_COMM)
+        if not isinstance(node, dict) or node.get("code") not in (0, "0", None):
+            raise ValueError("领取接口返回失败")
         ret = _app_ret(node)
         d = _app_data(node)
         coins = 0
@@ -2019,6 +2151,18 @@ class AppTasks(object):
             res.detail += "，无新增奖励"
         return res
 
+    @staticmethod
+    def _with_query_status(result, failures, total_sources):
+        if failures:
+            result.ok = False
+            result.skipped = False
+            names = "、".join(failures)
+            if len(failures) == total_sources:
+                result.detail = "查询失败（{}）".format(names)
+            else:
+                result.detail = "部分查询失败（{}）；已查询来源：{}".format(names, result.detail)
+        return result
+
     # ---------------- 模块 ----------------
 
     def app_task_claim(self, check_only: bool = False) -> Result:
@@ -2067,9 +2211,10 @@ class AppTasks(object):
 #   python3 QQ音乐签到.py --debug    # 额外打印每个接口的脱敏回包
 #   python3 QQ音乐签到.py --only vip_sign,coin_sign   # 只跑指定模块
 #   python3 QQ音乐签到.py --fresh     # 忽略本地缓存里的旧 key，强制用环境变量的
+#   python3 QQ音乐签到.py login       # 扫码登录：生成二维码，手机 QQ 扫码后自动写入 ck
 #
-# 凭证失效时脚本会把「需要重新抓 qm_keyst」写进日志和推送，不会自动做任何登录动作。
-# 说明文档见同目录 README.md；本文件为自包含单文件版，全部逻辑都在本文件内，无需其他模块。
+# 纯 HTTP、纯标准库、单文件；不需要抓包、不需要模拟器。
+# 凭证续期失败时，用 login 子命令扫码重新登录即可。
 
 
 import argparse
@@ -2082,6 +2227,8 @@ from pathlib import Path
 
 # 执行顺序：签到在前，领奖在后（有的奖励要求当天已签）
 MODULE_ORDER = [
+    "fan_guard",
+    "fan_tasks",
     "app_task_claim",
     "app_task_report",
     "app_ad_task",
@@ -2106,19 +2253,20 @@ MODULE_ORDER = [
 def run_account(account, modules, args, log) -> dict:
     """跑一个账号，返回 {ok, name, lines, gained, coins, expired}。"""
     state = {"ok": True, "name": account.display, "lines": [], "gained": 0,
-             "coins": 0, "expired": False, "results": []}
+             "coins": 0, "expired": False, "results": [], "warnings": 0}
     client = QMClient(account, data_dir(), log=log, debug=args.debug, fresh=args.fresh)
 
     # 1) 探活：先判凭证还能不能用，别把一堆模块全跑成 2000
     try:
         info = client.profile(live=True)
     except LoginExpired:
-        log("账号", "{} 凭证已过期，尝试用旧 key 续期".format(account.display))
-        try:
-            renewed = client.refresh()
-        except Exception as exc:                    # noqa: BLE001 续期失败不算异常流程
-            log("续期", "{} 续期异常：{}".format(account.display, str(exc)[:80]))
-            renewed = False
+        renewed = False
+        if not args.check:
+            log("账号", "{} 凭证已过期，尝试用旧 key 续期".format(account.display))
+            try:
+                renewed = client.refresh()
+            except Exception as exc:                # noqa: BLE001 续期失败不算异常流程
+                log("续期", "{} 续期异常：{}".format(account.display, redact(exc)[:80]))
         if renewed:
             try:
                 info = client.profile(live=True)
@@ -2151,18 +2299,19 @@ def run_account(account, modules, args, log) -> dict:
     log("账号", "{}（uin={}）登录态正常{}".format(
         state["name"], mask(account.uin), "，昵称 " + nick if nick else ""))
 
-    # 2) 逐模块执行，单项隔离
+    # 2) 单项隔离。
     box = Tasks(client, log)
     abox = AppTasks(client, log)
-    for key in MODULE_ORDER:
+    keys = MODULE_ORDER
+    for key in keys:
         if not modules.get(key):
             if args.debug:
                 log("跳过", "{} 已关闭".format(MODULE_LABELS[key]))
             continue
-        fn = getattr(box, key, None) or getattr(abox, key, None)
-        if not fn:
-            continue
         try:
+            fn = getattr(box, key, None) or getattr(abox, key, None)
+            if not fn:
+                continue
             res = fn(check_only=args.check)
         except LoginExpired:
             state["ok"] = False
@@ -2179,19 +2328,26 @@ def run_account(account, modules, args, log) -> dict:
             if args.debug:
                 log("异常", traceback.format_exc(limit=3))
         state["results"].append(res)
+        if not res.ok:
+            if key in OPTIONAL_MODULES:
+                state["warnings"] += 1
+            else:
+                state["ok"] = False
         state["gained"] += res.gained
         state["coins"] += res.coins
-        icon = "✅" if res.ok else "❌"
-        if res.skipped and res.ok:
-            icon = "➖"
+        if res.ok:
+            icon = "➖" if res.skipped else "✅"
+        else:
+            icon = "⚠️" if key in OPTIONAL_MODULES else "❌"
         log(MODULE_LABELS[key], "{} {}".format(icon, res.detail))
         state["lines"].append("{} {}：{}".format(icon, res.name, res.detail))
 
     # 3) 跑完再续一次，尽量把 72h 窗口往后推
-    try:
-        client.refresh()
-    except Exception:                                # noqa: BLE001 续期失败无所谓
-        pass
+    if not args.check and not state["expired"]:
+        try:
+            client.refresh()
+        except Exception:                            # noqa: BLE001 续期失败无所谓
+            pass
     return state
 
 
@@ -2204,6 +2360,9 @@ def build_summary(states, args, modules) -> tuple:
     fail_cnt = len(states) - ok_cnt
     head = "【QQ音乐{}】{} 个账号 · 成功 {} / 失败 {}".format(
         "体检" if args.check else "签到", len(states), ok_cnt, fail_cnt)
+    warn_total = sum(s.get("warnings", 0) for s in states)
+    if warn_total:
+        head += " · 警告 {}".format(warn_total)
     total_gain = sum(s["gained"] for s in states)
     total_coin = sum(s["coins"] for s in states)
     if total_gain or total_coin:
@@ -2345,6 +2504,240 @@ def main(argv=None) -> int:
         return 2
     return 0 if fail_cnt == 0 else 1
 
+
+# --------------------------------------------------------------------------
+# 扫码登录（纯标准库）：给二维码 → 手机 QQ 扫码确认 → 自动拿 qm_keyst 写 ck
+# --------------------------------------------------------------------------
+
+PTLOGIN_APPID = "716027609"
+PTLOGIN_DAID = "383"
+QQMUSIC_OAUTH_APPID = "100497308"
+QQMUSIC_OAUTH_CALLBACK = "https://y.qq.com/portal/wx_redirect.html"
+QQMUSIC_OAUTH_REDIRECT = QQMUSIC_OAUTH_CALLBACK + "?login_type=1&surl=https://y.qq.com/"
+
+
+def _hash33(value: str, seed: int = 0) -> int:
+    """QQ 二维码状态和授权表单使用不同的初始值。"""
+    for ch in value:
+        seed = (seed * 33 + ord(ch)) & 0x7FFFFFFF
+    return seed
+
+
+def _music_oauth_code(opener, jar, redirect: str, user_agent: str) -> str:
+    """完成已在手机上确认的 QQ 音乐授权，返回一次性授权码。"""
+    from uuid import uuid4
+
+    target = urllib.parse.urlsplit(redirect)
+    if (target.scheme != "https"
+            or target.netloc not in {"ssl.ptlogin2.graph.qq.com", "ssl.ptlogin2.qq.com"}
+            or target.path != "/check_sig"):
+        raise ValueError("QQ 登录回调地址无法验证")
+    headers = {"User-Agent": user_agent, "Referer": "https://xui.ptlogin2.qq.com/"}
+    with opener.open(urllib.request.Request(redirect, headers=headers), timeout=15):
+        pass
+
+    session_key = next((item.value for item in jar if item.name == "p_skey"
+                        and item.domain.lstrip(".") == "graph.qq.com"), "")
+    if not session_key:
+        raise ValueError("QQ 互联未建立授权会话")
+
+    state = uuid4().hex
+    form = urllib.parse.urlencode({
+        "response_type": "code", "client_id": QQMUSIC_OAUTH_APPID,
+        "redirect_uri": QQMUSIC_OAUTH_REDIRECT,
+        "scope": "get_user_info,get_app_friends", "state": state,
+        "switch": "", "from_ptlogin": "1", "src": "1", "update_auth": "1",
+        "openapi": "1010_1030", "g_tk": _hash33(session_key, 5381),
+        "auth_time": int(time.time() * 1000), "ui": str(uuid4()),
+    }).encode("ascii")
+    authorize = "https://graph.qq.com/oauth2.0/authorize"
+    request = urllib.request.Request(authorize, data=form, headers={
+        "User-Agent": user_agent, "Origin": "https://graph.qq.com", "Referer": authorize,
+    })
+    with opener.open(request, timeout=15) as response:
+        location = response.headers.get("Location", "")
+    callback = urllib.parse.urlsplit(location)
+    if callback._replace(query="", fragment="").geturl() != QQMUSIC_OAUTH_CALLBACK:
+        raise ValueError("QQ 互联未返回音乐授权回调，请确认手机授权结果")
+    params = urllib.parse.parse_qs(callback.query)
+    if params.get("state") != [state] or len(params.get("code", [])) != 1:
+        raise ValueError("QQ 音乐授权回调校验失败")
+    return params["code"][0]
+
+
+def _exchange_music_code(opener, code: str, user_agent: str) -> Account:
+    payload = {"comm": {"ct": 24, "cv": 0, "tmeLoginType": 2}, "req_1": {
+        "module": "QQConnectLogin.LoginServer", "method": "QQLogin", "param": {"code": code},
+    }}
+    request = urllib.request.Request(
+        "https://u.y.qq.com/cgi-bin/musicu.fcg", data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": user_agent,
+                 "Origin": "https://y.qq.com", "Referer": "https://y.qq.com/"},
+    )
+    with opener.open(request, timeout=15) as response:
+        result = json.load(response)
+    node = result.get("req_1") or {}
+    if result.get("code") != 0 or node.get("code") != 0:
+        status = node.get("code", result.get("code"))
+        raise ValueError("QQ 音乐未发放凭证（状态 {}）".format(status if isinstance(status, int) else "未知"))
+    data = node.get("data") or {}
+    uin = str(data.get("musicid") or "")
+    key = data.get("musickey") or ""
+    if not re.fullmatch(r"[1-9][0-9]{4,14}", uin) or not re.fullmatch(r"Q_H_L_[A-Za-z0-9_+=/-]{14,}", key):
+        raise ValueError("QQ 音乐登录返回的凭证格式异常")
+    return Account(uin=uin, key=key)
+
+
+def _update_ck_file(path: Path, account: Account) -> None:
+    """替换同一账号的凭证，保留其他账号、备注及注释。"""
+    from tempfile import NamedTemporaryFile
+
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        lines = []
+    updated = []
+    replaced = False
+    for line in lines:
+        parsed = _split_ck_line(line)
+        if not parsed or parsed[1].lstrip("oO0") != account.uin:
+            updated.append(line)
+        elif not replaced:
+            fields = [parsed[0], account.uin, account.key] if parsed[0] else [account.uin, account.key]
+            updated.append("#".join(fields))
+            replaced = True
+    if not replaced:
+        updated.append("{}#{}".format(account.uin, account.key))
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write("\n".join(updated) + "\n")
+            stream.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def login_cmd(argv=None) -> int:
+    """扫码登录并写入 ck.txt。无需抓包、无需模拟器。
+
+    用法： python QQ音乐签到.py login [--timeout 300]
+    """
+    import http.cookiejar
+
+    class KeepRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+        def http_error_302(self, req, fp, code, msg, headers):
+            return fp
+
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    ap = argparse.ArgumentParser(description="QQ音乐扫码登录，获取 qm_keyst")
+    ap.add_argument("--timeout", type=int, default=300, help="等待扫码的秒数（默认 300）")
+    ap.add_argument("--out", default="", help="二维码图片保存路径（默认 data/login_qr.png）")
+    a = ap.parse_args(argv)
+    if a.timeout <= 0:
+        ap.error("--timeout 必须为正整数")
+
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), KeepRedirect())
+
+    def get(url, referer="https://y.qq.com/"):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": ua, "Referer": referer,
+            "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9"})
+        try:
+            with opener.open(req, timeout=15) as r:
+                return r.read()
+        except Exception:
+            return b""
+
+    def cookie(name):
+        for c in cj:
+            if c.name == name and c.value:
+                return c.value
+        return ""
+
+    def poll_url(token):
+        return ("https://ssl.ptlogin2.qq.com/ptqrlogin?u1=%s&ptqrtoken=%s&ptredirect=0"
+                "&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-%s&js_ver=20110301"
+                "&js_type=1&login_sig=&pt_uistyle=40&aid=%s&daid=%s"
+                "&pt_3rd_aid=100497308&has_onekey=1"
+                % (urllib.parse.quote("https://graph.qq.com/oauth2.0/login_jump", safe=""),
+                   token, int(time.time() * 1000), PTLOGIN_APPID, PTLOGIN_DAID))
+
+    show = ("https://ssl.ptlogin2.qq.com/ptqrshow?appid=%s&e=2&l=M&s=3&d=200&v=4"
+            "&t=%s&daid=%s&pt_3rd_aid=100497308"
+            % (PTLOGIN_APPID, time.time(), PTLOGIN_DAID))
+
+    out = Path(a.out) if a.out else (data_dir() / "login_qr.png")
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    def refresh_qr():
+        png = get(show)
+        qrsig = cookie("qrsig")
+        if png[:8] != b"\x89PNG\r\n\x1a\n" or not qrsig:
+            return None
+        out.write_bytes(png)
+        return qrsig
+
+    qrsig = refresh_qr()
+    if not qrsig:
+        print("获取二维码失败，请检查网络后重试")
+        return 1
+    print("二维码已保存：{}".format(out))
+    print("请用手机 QQ 扫描该二维码，并在手机上点确认登录（{} 秒内有效，过期会自动刷新）"
+          .format(a.timeout))
+
+    deadline = time.time() + a.timeout
+    redirect = ""
+    last_tip = ""
+    while time.time() < deadline:
+        body = get(poll_url(_hash33(qrsig)), referer="https://y.qq.com/").decode("utf-8", "replace")
+        m = re.search(r"ptuiCB\('(\d+)','[^']*','([^']*)','[^']*','([^']*)'", body)
+        if not m:
+            time.sleep(2)
+            continue
+        code, url, msg = m.group(1), m.group(2), m.group(3)
+        if code == "0":
+            redirect = url
+            break
+        if code == "65":
+            qrsig_new = refresh_qr()
+            if qrsig_new:
+                qrsig = qrsig_new
+                print("二维码已刷新：{}".format(out))
+        elif code == "67" and last_tip != "67":
+            print("已扫描，请在手机上确认登录…")
+            last_tip = "67"
+        time.sleep(2)
+    else:
+        print("等待超时，未完成登录（可重跑 login 换新二维码）")
+        return 1
+
+    stage = "QQ 互联授权"
+    try:
+        code = _music_oauth_code(opener, cj, redirect, ua)
+        stage = "QQ 音乐凭证交换"
+        account = _exchange_music_code(opener, code, ua)
+        stage = "新凭证在线校验"
+        directory = data_dir()
+        client = QMClient(account, directory, log=SilentLog(), fresh=True)
+        valid, _ = client.verify()
+        if not valid:
+            print("新凭证未通过在线校验，已保留旧配置")
+            return 1
+        stage = "保存账号"
+        _update_ck_file(directory / "ck.txt", account)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, QMError) as exc:
+        print("{}失败（{}），已保留旧配置".format(stage, type(exc).__name__))
+        return 1
+    print("登录完成，账号 {} 的新凭证已通过在线校验并保存。".format(mask(account.uin)))
+    return 0
 
 
 # 可选的 Windows MuMu 设备操作，默认签到无需模拟器。
@@ -2947,240 +3340,6 @@ def device_daily_main(argv):
     device_daily_log("=== 结束 rc={} ===".format(rc))
     return rc
 
-
-# --------------------------------------------------------------------------
-# 扫码登录（零抓包）
-# --------------------------------------------------------------------------
-
-PTLOGIN_APPID = "716027609"
-PTLOGIN_DAID = "383"
-QQMUSIC_OAUTH_APPID = "100497308"
-QQMUSIC_OAUTH_CALLBACK = "https://y.qq.com/portal/wx_redirect.html"
-QQMUSIC_OAUTH_REDIRECT = QQMUSIC_OAUTH_CALLBACK + "?login_type=1&surl=https://y.qq.com/"
-
-
-def _hash33(value: str, seed: int = 0) -> int:
-    """QQ 二维码状态和授权表单使用不同的初始值。"""
-    for ch in value:
-        seed = (seed * 33 + ord(ch)) & 0x7FFFFFFF
-    return seed
-
-
-def _music_oauth_code(opener, jar, redirect: str, user_agent: str) -> str:
-    """完成已在手机上确认的 QQ 音乐授权，返回一次性授权码。"""
-    from uuid import uuid4
-
-    target = urllib.parse.urlsplit(redirect)
-    if (target.scheme != "https"
-            or target.netloc not in {"ssl.ptlogin2.graph.qq.com", "ssl.ptlogin2.qq.com"}
-            or target.path != "/check_sig"):
-        raise ValueError("QQ 登录回调地址无法验证")
-    headers = {"User-Agent": user_agent, "Referer": "https://xui.ptlogin2.qq.com/"}
-    with opener.open(urllib.request.Request(redirect, headers=headers), timeout=15):
-        pass
-
-    session_key = next((item.value for item in jar if item.name == "p_skey"
-                        and item.domain.lstrip(".") == "graph.qq.com"), "")
-    if not session_key:
-        raise ValueError("QQ 互联未建立授权会话")
-
-    state = uuid4().hex
-    form = urllib.parse.urlencode({
-        "response_type": "code", "client_id": QQMUSIC_OAUTH_APPID,
-        "redirect_uri": QQMUSIC_OAUTH_REDIRECT,
-        "scope": "get_user_info,get_app_friends", "state": state,
-        "switch": "", "from_ptlogin": "1", "src": "1", "update_auth": "1",
-        "openapi": "1010_1030", "g_tk": _hash33(session_key, 5381),
-        "auth_time": int(time.time() * 1000), "ui": str(uuid4()),
-    }).encode("ascii")
-    authorize = "https://graph.qq.com/oauth2.0/authorize"
-    request = urllib.request.Request(authorize, data=form, headers={
-        "User-Agent": user_agent, "Origin": "https://graph.qq.com", "Referer": authorize,
-    })
-    with opener.open(request, timeout=15) as response:
-        location = response.headers.get("Location", "")
-    callback = urllib.parse.urlsplit(location)
-    if callback._replace(query="", fragment="").geturl() != QQMUSIC_OAUTH_CALLBACK:
-        raise ValueError("QQ 互联未返回音乐授权回调，请确认手机授权结果")
-    params = urllib.parse.parse_qs(callback.query)
-    if params.get("state") != [state] or len(params.get("code", [])) != 1:
-        raise ValueError("QQ 音乐授权回调校验失败")
-    return params["code"][0]
-
-
-def _exchange_music_code(opener, code: str, user_agent: str) -> Account:
-    payload = {"comm": {"ct": 24, "cv": 0, "tmeLoginType": 2}, "req_1": {
-        "module": "QQConnectLogin.LoginServer", "method": "QQLogin", "param": {"code": code},
-    }}
-    request = urllib.request.Request(
-        "https://u.y.qq.com/cgi-bin/musicu.fcg", data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": user_agent,
-                 "Origin": "https://y.qq.com", "Referer": "https://y.qq.com/"},
-    )
-    with opener.open(request, timeout=15) as response:
-        result = json.load(response)
-    node = result.get("req_1") or {}
-    if result.get("code") != 0 or node.get("code") != 0:
-        status = node.get("code", result.get("code"))
-        raise ValueError("QQ 音乐未发放凭证（状态 {}）".format(status if isinstance(status, int) else "未知"))
-    data = node.get("data") or {}
-    uin = str(data.get("musicid") or "")
-    key = data.get("musickey") or ""
-    if not re.fullmatch(r"[1-9][0-9]{4,14}", uin) or not re.fullmatch(r"Q_H_L_[A-Za-z0-9_+=/-]{14,}", key):
-        raise ValueError("QQ 音乐登录返回的凭证格式异常")
-    return Account(uin=uin, key=key)
-
-
-def _update_ck_file(path: Path, account: Account) -> None:
-    """替换同一账号的凭证，保留其他账号、备注及注释。"""
-    from tempfile import NamedTemporaryFile
-
-    try:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
-    except FileNotFoundError:
-        lines = []
-    updated = []
-    replaced = False
-    for line in lines:
-        parsed = _split_ck_line(line)
-        if not parsed or parsed[1].lstrip("oO0") != account.uin:
-            updated.append(line)
-        elif not replaced:
-            fields = [parsed[0], account.uin, account.key] if parsed[0] else [account.uin, account.key]
-            updated.append("#".join(fields))
-            replaced = True
-    if not replaced:
-        updated.append("{}#{}".format(account.uin, account.key))
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-        tmp = Path(stream.name)
-        try:
-            stream.write("\n".join(updated) + "\n")
-            stream.close()
-            tmp.replace(path)
-        finally:
-            tmp.unlink(missing_ok=True)
-
-
-def login_cmd(argv=None) -> int:
-    """扫码登录并写入 ck.txt。无需抓包、无需模拟器。
-
-    用法： python QQ音乐签到.py login [--timeout 300]
-    """
-    import http.cookiejar
-
-    class KeepRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
-        def http_error_302(self, req, fp, code, msg, headers):
-            return fp
-
-        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-    ap = argparse.ArgumentParser(description="QQ音乐扫码登录，获取 qm_keyst")
-    ap.add_argument("--timeout", type=int, default=300, help="等待扫码的秒数（默认 300）")
-    ap.add_argument("--out", default="", help="二维码图片保存路径（默认 data/login_qr.png）")
-    a = ap.parse_args(argv)
-    if a.timeout <= 0:
-        ap.error("--timeout 必须为正整数")
-
-    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-    cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), KeepRedirect())
-
-    def get(url, referer="https://y.qq.com/"):
-        req = urllib.request.Request(url, headers={
-            "User-Agent": ua, "Referer": referer,
-            "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9"})
-        try:
-            with opener.open(req, timeout=15) as r:
-                return r.read()
-        except Exception:
-            return b""
-
-    def cookie(name):
-        for c in cj:
-            if c.name == name and c.value:
-                return c.value
-        return ""
-
-    def poll_url(token):
-        return ("https://ssl.ptlogin2.qq.com/ptqrlogin?u1=%s&ptqrtoken=%s&ptredirect=0"
-                "&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-%s&js_ver=20110301"
-                "&js_type=1&login_sig=&pt_uistyle=40&aid=%s&daid=%s"
-                "&pt_3rd_aid=100497308&has_onekey=1"
-                % (urllib.parse.quote("https://graph.qq.com/oauth2.0/login_jump", safe=""),
-                   token, int(time.time() * 1000), PTLOGIN_APPID, PTLOGIN_DAID))
-
-    show = ("https://ssl.ptlogin2.qq.com/ptqrshow?appid=%s&e=2&l=M&s=3&d=200&v=4"
-            "&t=%s&daid=%s&pt_3rd_aid=100497308"
-            % (PTLOGIN_APPID, time.time(), PTLOGIN_DAID))
-
-    out = Path(a.out) if a.out else (data_dir() / "login_qr.png")
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    def refresh_qr():
-        png = get(show)
-        qrsig = cookie("qrsig")
-        if png[:8] != b"\x89PNG\r\n\x1a\n" or not qrsig:
-            return None
-        out.write_bytes(png)
-        return qrsig
-
-    qrsig = refresh_qr()
-    if not qrsig:
-        print("获取二维码失败，请检查网络后重试")
-        return 1
-    print("二维码已保存：{}".format(out))
-    print("请用手机 QQ 扫描该二维码，并在手机上点确认登录（{} 秒内有效，过期会自动刷新）"
-          .format(a.timeout))
-
-    deadline = time.time() + a.timeout
-    redirect = ""
-    last_tip = ""
-    while time.time() < deadline:
-        body = get(poll_url(_hash33(qrsig)), referer="https://y.qq.com/").decode("utf-8", "replace")
-        m = re.search(r"ptuiCB\('(\d+)','[^']*','([^']*)','[^']*','([^']*)'", body)
-        if not m:
-            time.sleep(2)
-            continue
-        code, url, msg = m.group(1), m.group(2), m.group(3)
-        if code == "0":
-            redirect = url
-            break
-        if code == "65":
-            qrsig_new = refresh_qr()
-            if qrsig_new:
-                qrsig = qrsig_new
-                print("二维码已刷新：{}".format(out))
-        elif code == "67" and last_tip != "67":
-            print("已扫描，请在手机上确认登录…")
-            last_tip = "67"
-        time.sleep(2)
-    else:
-        print("等待超时，未完成登录（可重跑 login 换新二维码）")
-        return 1
-
-    stage = "QQ 互联授权"
-    try:
-        code = _music_oauth_code(opener, cj, redirect, ua)
-        stage = "QQ 音乐凭证交换"
-        account = _exchange_music_code(opener, code, ua)
-        stage = "新凭证在线校验"
-        directory = data_dir()
-        client = QMClient(account, directory, log=SilentLog(), fresh=True)
-        valid, _ = client.verify()
-        if not valid:
-            print("新凭证未通过在线校验，已保留旧配置")
-            return 1
-        stage = "保存账号"
-        _update_ck_file(directory / "ck.txt", account)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, QMError) as exc:
-        print("{}失败（{}），已保留旧配置".format(stage, type(exc).__name__))
-        return 1
-    print("登录完成，账号 {} 的新凭证已通过在线校验并保存。".format(mask(account.uin)))
-    return 0
 
 
 if __name__ == "__main__":
