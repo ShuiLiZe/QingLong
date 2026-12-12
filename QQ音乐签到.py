@@ -2255,7 +2255,7 @@ class AppTasks(object):
             return res
         done, fails = [], []
         already_claimed = 0
-        app_only = 0
+        app_only = []
         for task in ready:
             act, task_id = task["_actID"], task["ID"]
             try:
@@ -2264,7 +2264,7 @@ class AppTasks(object):
                 code = str(getattr(exc, "code", "") or "")
                 if code == "109999" or "109999" in str(exc):
                     # 服务端要求 App 内领取（如定时宝箱），脚本拿不到，属预期
-                    app_only += 1
+                    app_only.append(task)
                     continue
                 fails.append("{}/{}：{}".format(act, task_id, redact(str(exc))))
                 continue
@@ -2274,10 +2274,33 @@ class AppTasks(object):
             elif ret in (100004, 14816772):
                 already_claimed += 1
             elif str(ret) == "109999":
-                app_only += 1
+                app_only.append(task)
             else:
                 fails.append("{}/{} ret={}".format(act, task_id, ret))
             sleep(random.uniform(0.6, 1.4))
+        if app_only and os.environ.get("QQMUSIC_DEVICE_UIN", "").strip() == self.c.uin:
+            serial = os.environ.get("QQMUSIC_ADB_SERIAL", "").strip()
+            if not serial:
+                fails.append("已绑定设备账号，但缺少 QQMUSIC_ADB_SERIAL")
+            else:
+                device_rc = device_claim_main(["--serial", serial])
+                # 即使设备流程中途失败，也可能已领到部分奖励。按活动和任务 ID 回查。
+                self._cache = None
+                refreshed, query_errors = self._collect_claim_tasks()
+                states = {(str(t["_actID"]), str(t["ID"])): str(t.get("State"))
+                          for t in self._unique_tasks(refreshed)}
+                remaining = []
+                for task in app_only:
+                    if states.get((str(task["_actID"]), str(task["ID"]))) == "3":
+                        done.append(str(task.get("Name") or task["ID"]))
+                        res.coins += sum(v for tp, v in _prizes(task) if tp == 12 and v > 0)
+                    else:
+                        remaining.append(task)
+                app_only = remaining
+                if query_errors:
+                    fails.append("设备操作后复查失败：" + "、".join(query_errors))
+                if app_only:
+                    fails.append("设备流程返回 {}，服务端尚未确认 {} 项已领".format(device_rc, len(app_only)))
         if done:
             res.detail = "领取 {} 项：{}".format(len(done), "、".join(done[:12]))
             if res.coins:
@@ -2286,7 +2309,7 @@ class AppTasks(object):
             detail = "{} 项已领取".format(already_claimed)
             res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
         if app_only:
-            detail = "{} 项需在 App 内领取".format(app_only)
+            detail = "{} 项需在 App 内领取".format(len(app_only))
             res.detail = "{}；{}".format(res.detail, detail) if res.detail else detail
             res.skipped = "需 App 领取"
         if fails:
@@ -2312,13 +2335,17 @@ class AppTasks(object):
 
     # ---------------- 模块 ----------------
 
-    def app_task_claim(self, check_only: bool = False) -> Result:
-        """领取楼层、定时宝箱和金币连签中可领的金币奖励。"""
-        name = MODULE_LABELS.get("app_task_claim", "App 任务领奖")
+    def _collect_claim_tasks(self):
         tasks = list(self.tasks())
         failures = list(self._floor_failures)
         tasks.extend(self._read_tasks("定时宝箱", self._timer_tasks, failures))
         tasks.extend(self._read_tasks("金币连签", self._coin_sign_tasks, failures))
+        return tasks, failures
+
+    def app_task_claim(self, check_only: bool = False) -> Result:
+        """领取楼层、定时宝箱和金币连签中可领的金币奖励。"""
+        name = MODULE_LABELS.get("app_task_claim", "App 任务领奖")
+        tasks, failures = self._collect_claim_tasks()
         result = self._claim_ready(tasks, name, check_only)
         return self._with_query_status(result, failures, len(FLOOR_PAGES) + 2)
 
@@ -3490,8 +3517,301 @@ def device_daily_main(argv):
 
 
 
+# 青龙可单独调用的可见 UI 领奖入口，不依赖 Cookie 或 Windows 模拟器配置。
+_CLAIM_BUTTONS = {"领取", "领奖", "领取奖励", "领金币", "立即领取"}
+_CLAIM_DONE = {"已领取", "已领", "领取成功", "领奖成功"}
+_CLAIM_CHALLENGES = RISK_TEXTS + ("请输入图中彩色字体内容", "请输入验证码的答案")
+_LOGIN_MARKS = {"QQ登录", "微信登录", "扫码登录", "其他登录方式", "手机号登录", "一键登录", "同意并登录"}
+_COIN_MARKS = {"每日任务", "赚金币", "兑换好礼", "兑好礼", "看视频领金币", "定时宝箱", "金币狂欢节"}
+_COIN_BALANCE = re.compile(r'金币收益[:：]\s*([0-9]+(?:,[0-9]{3})*)(?:\s*金币(?:[，,].*)?)?')
+
+
+def _claim_labels(node):
+    values = (node.get('text'), node.get('content-desc') or node.get('desc'))
+    return {value.strip() for value in values if value and value.strip()}
+
+
+class ClaimScreen:
+    """统一消费 uiautomator XML 节点或 OCR 节点。"""
+
+    def __init__(self, nodes, source='xml'):
+        self.nodes = [n for n in nodes
+                      if n.get('package') in (None, PKG) and n.get('visible-to-user') != 'false']
+        self.parents = {child: node for node in self.nodes if isinstance(node, ET.Element) for child in node}
+        self.labels = set().union(*(_claim_labels(n) for n in self.nodes)) if self.nodes else set()
+        text = ' '.join(sorted(self.labels))
+        if any(w in text for w in _CLAIM_CHALLENGES):
+            raise ValueError('设备要求人工验证。请在 QQ音乐内手动完成验证，再重新运行')
+        if self.labels & _LOGIN_MARKS or ('登录' in text and '同意' in text):
+            raise ValueError('请在设备上手动登录 QQ音乐，再重新运行')
+        values = {int(m.group(1).replace(',', '')) for s in self.labels if (m := _COIN_BALANCE.fullmatch(s))}
+        self.balance = next(iter(values)) if len(values) == 1 else None
+        marked = '金币中心' in self.labels or any(s.startswith('金币收益') for s in self.labels)
+        self.coin_page = marked and bool(self.labels & _COIN_MARKS)
+        self.webview = any('WebView' in (n.get('cls') or n.get('class') or '') for n in self.nodes)
+        self.ocr_mode = source == 'ocr' or any('confidence' in n or n.get('source') == 'ocr'
+                                               for n in self.nodes)
+
+    @classmethod
+    def from_xml(cls, raw):
+        return cls(list(ET.fromstring(raw).iter('node')), 'xml')
+
+    def opaque_webview(self):
+        """WebView 且拿不到足够文字时，改用截图 OCR。"""
+        return self.webview and (not self.coin_page or len(self.labels) < 4
+                                or not any(_claim_labels(n) & _CLAIM_BUTTONS for n in self.nodes))
+
+    @staticmethod
+    def _desc(node):
+        return list(node.iter('node')) if isinstance(node, ET.Element) else [node]
+
+    def _parent(self, node):
+        return self.parents.get(node) if isinstance(node, ET.Element) else None
+
+    def targets(self, names, prefer_clickable=False):
+        """返回匹配的标签节点、标签中心坐标和是否关联可点击控件。"""
+        found = []
+        for node in self.nodes:
+            labels = _claim_labels(node)
+            if not labels or not labels <= names or node.get('enabled') == 'false':
+                continue
+            ancestor = node
+            while ancestor is not None and ancestor.get('clickable') != 'true':
+                ancestor = self._parent(ancestor)
+            if ancestor is not None and ancestor.get('enabled') == 'false':
+                continue
+            clean = ancestor is not None and not any(_claim_labels(n) - names
+                                                     for n in self._desc(ancestor))
+            if clean and self._box(ancestor):
+                node = ancestor
+            elif node.get('clickable') != 'true' and self._desc(node)[1:]:
+                continue
+            box = self._box(node)
+            if box:
+                point = ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+                found.append((node, point, clean))
+        if not found:
+            return []
+        clicked = [item for item in found if item[2]]
+        unique = {}
+        for item in ((clicked or found) if prefer_clickable else found):
+            unique.setdefault(item[1], item)
+        return list(unique.values())
+
+    @staticmethod
+    def _box(node):
+        bounds = node.get('bounds')
+        if isinstance(bounds, tuple) and len(bounds) == 4:
+            box = tuple(int(v) for v in bounds)
+        elif isinstance(bounds, str):
+            m = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', bounds)
+            box = tuple(map(int, m.groups())) if m else None
+        else:
+            box = None
+        return box if box and box[0] < box[2] and box[1] < box[3] else None
+
+    def rewards(self):
+        if not self.coin_page:
+            return {}
+        grouped = {}
+        for node, point, clickable in self.targets(_CLAIM_BUTTONS):
+            labels = _claim_labels(node)
+            key = node.get('row') or ''
+            parent = self._parent(node)
+            if clickable and labels == {'领金币'}:
+                key = '定时宝箱'
+            if not key and not self.ocr_mode:
+                row = parent
+                for _ in range(4):
+                    if row is None:
+                        break
+                    row_labels = set().union(*(_claim_labels(n) for n in self._desc(row)))
+                    if row_labels & {'金币中心', '每日任务', '去完成', '去下载', '提现', '翻倍领取'}:
+                        break
+                    buttons = [n for n in self._desc(row) if n.get('clickable') == 'true']
+                    if any(n is not node and n is not row for n in buttons):
+                        break
+                    titles = sorted(s for s in row_labels - _CLAIM_BUTTONS - _CLAIM_DONE
+                                    if re.search(r'[\u4e00-\u9fff]', s) and not s.startswith('金币收益'))
+                    if titles:
+                        key = ' / '.join(titles)
+                        break
+                    row = self._parent(row)
+            if re.search(r'去下载|提现|翻倍', key):
+                continue
+            if not key or (self.ocr_mode and not re.search(r'可领取|任务完成|浏览任务|宝箱', key)):
+                continue
+            grouped.setdefault(key, {})[point] = (node, parent)
+
+        rewards = {}
+        for key, targets in grouped.items():
+            if len(targets) == 1:
+                rewards[key] = next(iter(targets))
+                continue
+            parents = {parent for _, parent in targets.values()}
+            if key == '定时宝箱' and len(targets) == 2 and len(parents) == 1 and None not in parents:
+                (point_a, (node_a, _)), (point_b, (node_b, _)) = targets.items()
+                ax1, ay1, ax2, ay2 = self._box(node_a)
+                bx1, by1, bx2, by2 = self._box(node_b)
+                if min(ax2, bx2) > max(ax1, bx1) and min(ay2, by2) > max(ay1, by1):
+                    area_a = (ax2 - ax1) * (ay2 - ay1)
+                    area_b = (bx2 - bx1) * (by2 - by1)
+                    if area_a != area_b:
+                        rewards[key] = point_a if area_a > area_b else point_b
+                        continue
+            raise ValueError('同名奖励行无法唯一定位：' + key)
+        return rewards
+
+
+class ClaimDevice:
+    def __init__(self, binary, serial, ocr=None):
+        self.command = [binary, '-s', serial]
+        self.dump_path = '/data/local/tmp/qqmusic-claim-{}.xml'.format(os.urandom(8).hex())
+        self.ocr = ocr
+
+    def run(self, *args):
+        return self.run_bytes(*args).decode('utf-8', 'replace')
+
+    def run_bytes(self, *args):
+        proc = subprocess.run(self.command + list(args), capture_output=True, timeout=25)
+        if proc.returncode:
+            raise ValueError('ADB {} 失败：{}'.format(
+                args[0], proc.stderr.decode('utf-8', 'replace').strip()[:200]))
+        return proc.stdout
+
+    def focused(self):
+        raw = self.run('shell', 'dumpsys', 'window')
+        return bool(re.search(r'mCurrentFocus=Window\{[^\n}]*\s' + re.escape(PKG) + r'/', raw))
+
+    def xml_raw(self):
+        # MuMu 的 uiautomator 有时写完 XML 后以 139 退出。清掉上一帧，只接受本次新文件。
+        self.run('shell', 'rm', '-f', self.dump_path)
+        proc = subprocess.run(self.command + ['shell', 'uiautomator', 'dump', self.dump_path],
+                              capture_output=True, timeout=25)
+        if self.dump_path.encode() not in proc.stdout:
+            return None
+        raw = self.run('exec-out', 'cat', self.dump_path)
+        return raw if '<node' in raw else None
+
+    def load_ocr(self):
+        if self.ocr is None:
+            try:
+                from qqmusic_claim_ocr import screenshot_nodes
+            except ImportError as exc:
+                raise ValueError('金币中心 WebView 无可读文字，需安装截图 OCR 模块') from exc
+            self.ocr = screenshot_nodes
+        return self.ocr
+
+    def screen(self):
+        if not self.focused():
+            raise ValueError('前台窗口不是 QQ音乐')
+        page = None
+        raw = self.xml_raw()
+        if raw:
+            try:
+                page = ClaimScreen.from_xml(raw)
+            except ET.ParseError:
+                page = None
+        if (page is not None and not env_bool('QQMUSIC_CLAIM_OCR')
+                and not page.opaque_webview()):
+            return page
+        nodes = self.load_ocr()(self.run_bytes('exec-out', 'screencap', '-p')) or []
+        if not nodes:
+            raise ValueError('WebView 页面无法读取文字（OCR 无结果）')
+        return ClaimScreen(nodes, 'ocr')
+
+    def tap(self, point):
+        if not self.focused():
+            raise ValueError('点击前前台窗口已改变')
+        self.run('shell', 'input', 'tap', *(str(v) for v in point))
+
+    def open_coin(self):
+        if self.run('get-state').strip() != 'device':
+            raise ValueError('指定的 ADB 设备未就绪')
+        if not self.focused():
+            self.run('shell', 'monkey', '-p', PKG, '-c', 'android.intent.category.LAUNCHER', '1')
+            for _ in range(5):
+                time.sleep(1)
+                if self.focused():
+                    break
+        page = self.screen()
+        if page.coin_page:
+            return page
+        points = page.targets({'金币'}, prefer_clickable=True)
+        if not points:
+            home = page.targets({'首页'}, prefer_clickable=True)
+            if len(home) == 1:
+                self.tap(home[0][1])
+                time.sleep(2)
+                page = self.screen()
+                if page.coin_page:
+                    return page
+                points = page.targets({'金币'}, prefer_clickable=True)
+        if len(points) != 1:
+            raise ValueError('未找到唯一的顶部金币入口，请手动打开金币页面后重试')
+        self.tap(points[0][1])
+        time.sleep(2)
+        page = self.screen()
+        if not page.coin_page:
+            raise ValueError('未确认金币中心，请手动打开页面后重试')
+        return page
+
+
+def run_device_claim(device, check=False):
+    page = device.open_coin()
+    rewards = page.rewards()
+    device_log('当前设备账号，可见且可确认的领奖行 {} 条'.format(len(rewards)))
+    for key in rewards:
+        device_log('待领：' + key)
+    if check:
+        return 0
+    for key in rewards:
+        page = device.screen()
+        current = page.rewards()
+        if not page.coin_page or key not in current:
+            raise ValueError('领奖前页面或任务状态已改变：' + key)
+        device.tap(current[key])
+        for _ in range(3):
+            time.sleep(1)
+            after = device.screen()
+            if not after.coin_page:
+                raise ValueError('领奖后离开金币中心，结果未确认：' + key)
+            remaining = after.rewards()
+            increased = page.balance is not None and after.balance is not None and after.balance > page.balance
+            newly_done = (after.labels - page.labels) & _CLAIM_DONE
+            if key not in remaining and (increased or newly_done):
+                device_log('已确认领取：' + key)
+                break
+        else:
+            raise ValueError('点击后未确认到账，停止且不重复点击：' + key)
+    return 0
+
+
+def device_claim_main(argv):
+    parser = argparse.ArgumentParser(description='使用指定 ADB 设备当前登录的 QQ音乐账号领取可见奖励')
+    parser.add_argument('--adb', default=os.environ.get('QQMUSIC_ADB') or 'adb', help='adb 可执行文件')
+    parser.add_argument('--serial', default=os.environ.get('QQMUSIC_ADB_SERIAL'), help='adb devices 中的设备序列号')
+    parser.add_argument('--check', action='store_true', help='进入金币中心，仅列出可确认的奖励')
+    args = parser.parse_args(argv)
+    if not args.serial or not args.serial.strip():
+        parser.error('请提供 --serial 或 QQMUSIC_ADB_SERIAL')
+    device = ClaimDevice(args.adb, args.serial.strip())
+    try:
+        return run_device_claim(device, args.check)
+    except (OSError, ValueError, subprocess.TimeoutExpired, ET.ParseError) as exc:
+        device_log('设备领奖失败：' + str(exc))
+        return 1
+    finally:
+        try:
+            device.run('shell', 'rm', '-f', device.dump_path)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+
+
 if __name__ == "__main__":
     mode = sys.argv[1:2]
+    if mode == ["device-claim"]:
+        sys.exit(device_claim_main(sys.argv[2:]))
     if mode == ["login"]:
         sys.exit(login_cmd(sys.argv[2:]))
     if mode == ["device"]:
