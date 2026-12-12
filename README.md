@@ -18,5 +18,5 @@
 
 ## 根目录单文件任务
 
-- `QQ音乐签到.py` 每天 08:05 执行，读取 `QQMUSIC_CK` 或 `/ql/data/qqmusic/ck.txt`。用 `--check` 体检。Windows 设备工具使用 `device` 和 `device-daily` 子命令，分别支持 `--help`。
+- `QQ音乐签到.py` 每天 08:05 执行，读取 `QQMUSIC_CK` 或 `/ql/data/qqmusic/ck.txt`。用 `--check` 体检。凭证过期时用 `login` 子命令扫码（手机 QQ 确认，自动写回 ck，无需抓包）；Windows 设备工具使用 `device` 和 `device-daily` 子命令，分别支持 `--help`。
 - `O站每日任务.py` 每天 08:15 执行，读取 `OPENORIGIN_COOKIE`。用 `--check-only` 查看进度。

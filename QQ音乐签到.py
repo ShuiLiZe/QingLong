@@ -20,8 +20,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import argparse
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -163,10 +165,16 @@ class Logger:
             except OSError:
                 self.log_file = None
 
+    def _emit(self, line: str) -> None:
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError as exc:
+            print(line.encode(exc.encoding, 'backslashreplace').decode(exc.encoding), flush=True)
+        self._file(line)
+
     def __call__(self, tag: str, msg: str) -> None:
         line = "[{}] [{}] {}".format(now_cn().strftime("%m-%d %H:%M:%S"), tag, redact(msg))
-        print(line, flush=True)
-        self._file(line)
+        self._emit(line)
 
     def raw(self, tag: str, raw: str) -> None:
         """--debug 时打印响应原文（已脱敏），平时完全不落盘。"""
@@ -176,8 +184,7 @@ class Logger:
         if len(body) > 1200:
             body = body[:1200] + "…(截断)"
         line = "[{}] [{}] {}".format(now_cn().strftime("%m-%d %H:%M:%S"), tag, body)
-        print(line, flush=True)
-        self._file(line)
+        self._emit(line)
 
     def warn(self, msg: str, tag: str = "警告") -> None:
         """qm_app 等模块按 log.warn(...) 调用；Logger 是 __call__ 风格，这里补个别名。"""
@@ -1528,74 +1535,98 @@ class Tasks:
     # -- 10. 领取「已完成」的每日任务奖励 ------------------------------------
     def daily_task_claim(self, check_only: bool = False) -> Result:
         name = MODULE_LABELS["daily_task_claim"]
-        tasks, hit_page = self._fetch_daily_tasks()
+        tasks, _ = self._fetch_daily_tasks()
         if tasks is None:
-            return Result("daily_task_claim", name, False, "任务列表拉取失败（各页面均无回包）")
+            return Result("daily_task_claim", name, False, "任务列表拉取失败（部分页面或全部页面查询失败）")
         if not tasks:
-            return Result("daily_task_claim", name, True, "今日无每日任务（活动未开）", skipped=True)
+            return Result("daily_task_claim", name, True, "今日无每日任务", skipped=True)
 
-        # State==2 = 已完成待领；State==3 = 已领完；Type==600 是定时领金币，留给用户手动
         claimable = []
+        activity_states = []
+        timers = 0
         for task in tasks:
-            if int(task.get("State") or 0) != 2:
-                continue
-            if int(task.get("Type") or 0) == 600:
-                continue
-            # 必须有真金白银（Type=12 金币且 Value>0）的奖，Value=0 的是占位任务
-            coins_prize = [p for p in (task.get("PrizeList") or [])
-                           if isinstance(p, dict) and int(p.get("Type") or 0) == 12
-                           and int(p.get("Value") or 0) > 0]
-            if not coins_prize:
-                continue
-            task["_coins"] = int(coins_prize[0].get("Value") or 0)
-            claimable.append(task)
-        if not claimable:
-            done = len([t for t in tasks if int(t.get("State") or 0) == 3])
-            return Result("daily_task_claim", name, True,
-                          "无可领任务（共 {} 个，已完成 {} 个）".format(len(tasks), done),
-                          skipped=True)
-        if check_only:
-            return Result("daily_task_claim", name, True,
-                          "待领 {} 个任务奖励（--check 只读）：{}".format(
-                              len(claimable),
-                              "、".join(_task_label(t) for t in claimable[:5])), skipped=True)
+            state = str(task.get("State"))
+            status = {"1": "待做", "2": "待领", "3": "已领"}.get(state, "状态 {}".format(state))
+            if str(task.get("Type")) == "600":
+                timers += 1
+                status = "{}（定时任务由 App 任务领奖处理）".format(status)
+            else:
+                activity_states.append(state)
+                if state == "2":
+                    if isinstance(task.get("PrizeList"), (list, tuple)) and any(
+                        tp == 12 and value > 0 for tp, value in _prizes(task)
+                    ):
+                        claimable.append(task)
+                    else:
+                        status = "请进入活动页查看奖励"
+            if check_only:
+                self.log("每日任务明细", "{} · {}".format(status, _task_label(task)))
 
-        claimed, coins, fails = [], 0, 0
-        for task in claimable[:12]:
+        timer_detail = "，另有 {} 个定时任务由 App 任务领奖处理".format(timers) if timers else ""
+        if not claimable:
+            done = activity_states.count("3")
+            todo = activity_states.count("1")
+            detail = "无可领金币奖励（活动页共 {} 个：已领 {}、待做 {}、需进入活动页查看奖励 {}）".format(
+                len(activity_states), done, todo, activity_states.count("2"))
+            if todo:
+                detail += "，待做任务需在 App/活动页完成"
+            return Result("daily_task_claim", name, True, detail + timer_detail, skipped=True)
+        if check_only:
+            detail = "待领 {} 个任务奖励（--check 只读）：{}".format(
+                len(claimable), "、".join(str(_task_label(t)) for t in claimable[:5]))
+            return Result("daily_task_claim", name, True, detail + timer_detail, skipped=True)
+
+        claimed, coins, fails, already = [], 0, 0, 0
+        seen = set()
+        for task in claimable:
             task_id = _task_id(task)
             act_id = task.get("_actID") or DAILY_TASK_ACT_ID
             if not task_id:
+                fails += 1
                 continue
+            identity = (act_id, str(task_id))
+            if identity in seen:
+                continue
+            seen.add(identity)
             try:
-                res = _data(self.c.app(MOD_ACT_TASK, "AwardTaskPrize",
-                                       {"actID": act_id, "TaskID": task_id},
-                                       ct=23, cv=0, mesh="DevopsBase",
-                                       cgi_key="AwardTaskPrize"))
+                node = self.c.app(MOD_ACT_TASK, "AwardTaskPrize",
+                                  {"actID": act_id, "TaskID": task_id},
+                                  ct=23, cv=0, mesh="DevopsBase",
+                                  cgi_key="AwardTaskPrize")
             except Exception:                      # noqa: BLE001 单个失败继续
                 fails += 1
                 continue
-            code = int(res.get("retCode") if res.get("retCode") is not None else 0)
-            if code == 0:
-                claimed.append(_task_label(task))
-                coins += _dig_int(res, ("awardValue", "RewardGold", "coinNum", "coin"), 0)
+            code = _app_ret(node) if isinstance(node, dict) and str(node.get("code", 0)) == "0" else None
+            if code in (CODE_COIN_TASK_CLAIMED, 14816772):
+                already += 1
+            elif code == 0:
+                claimed.append(str(_task_label(task)))
+                coins += _dig_int(_app_data(node), ("awardValue", "RewardGold", "coinNum", "coin"), 0)
             else:
                 fails += 1
             sleep(0.7)
 
-        if not claimed:
-            return Result("daily_task_claim", name, False,
-                          "{} 个奖励领取失败".format(fails or len(claimable)))
-        detail = "领取 {} 个任务奖励：{}".format(len(claimed), "、".join(claimed[:6]))
-        if len(claimed) > 6:
-            detail += " 等"
-        if coins:
-            detail += "，共 +{} 金币".format(coins)
-        if fails:
-            detail += "（{} 个失败）".format(fails)
-        return Result("daily_task_claim", name, True, detail, coins=coins)
+        if claimed:
+            detail = "领取 {} 个任务奖励：{}".format(len(claimed), "、".join(claimed[:6]))
+            if len(claimed) > 6:
+                detail += " 等"
+            if coins:
+                detail += "，共 +{} 金币".format(coins)
+            if fails:
+                detail += "，{} 个奖励领取失败".format(fails)
+        elif fails:
+            detail = "{} 个奖励领取失败".format(fails)
+        else:
+            return Result("daily_task_claim", name, True,
+                          "{} 个奖励均已领取".format(already) + timer_detail, skipped=True)
+        if already:
+            detail += "，{} 个此前已领".format(already)
+        return Result("daily_task_claim", name, not fails, detail + timer_detail, coins=coins)
 
     def _fetch_daily_tasks(self):
-        """按 DAILY_TASK_PAGES 顺序试；返回 (任务列表, 命中的 pageID)，全失败返回 (None, None)。"""
+        """返回首个有任务的页面。只有各页都查询成功且无任务时才返回空列表。"""
+        first_empty_page = None
+        page_failed = False
         for page_id, floors in DAILY_TASK_PAGES:
             try:
                 node = self.c.app(MOD_FLOOR, "GetFloors", {
@@ -1604,34 +1635,45 @@ class Tasks:
                 }, ct=1, cv=200605, mesh="DevopsCoinCenter3", cgi_key="GetFloors")
             except Exception as exc:               # noqa: BLE001 换下一个页面
                 self.log("每日任务", "页面 {} 拉取失败：{}".format(page_id, str(exc)[:60]))
+                page_failed = True
                 continue
-            data = _data(node)
-            if not _ok(node) and not data.get("Floors"):
+            data = _app_data(node)
+            page_floors = data.get("Floors")
+            if (not isinstance(page_floors, list) or str(node.get("code", 0)) != "0"
+                    or (any(key in data for key in ("retCode", "Ret", "ret")) and _app_ret(node) != 0)):
+                page_failed = True
                 continue
             tasks = []
-            for floor in data.get("Floors") or []:
-                for item in (floor or {}).get("ItemList") or []:
-                    conf = (item or {}).get("ResourceConf")
+            for floor in page_floors:
+                items = floor.get("ItemList") if isinstance(floor, dict) else None
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    conf = item.get("ResourceConf") if isinstance(item, dict) else None
                     if isinstance(conf, str):
                         try:
-                            import json
                             conf = json.loads(conf)
                         except ValueError:
                             continue
                     if not isinstance(conf, dict):
                         continue
                     act_id = conf.get("ActID") or DAILY_TASK_ACT_ID
-                    module_conf = conf.get("ActTaskModule") or {}
-                    for task in module_conf.get("TaskList") or []:
+                    module_conf = conf.get("ActTaskModule")
+                    task_list = module_conf.get("TaskList") if isinstance(module_conf, dict) else None
+                    if not isinstance(task_list, list):
+                        continue
+                    for task in task_list:
                         if isinstance(task, dict):
                             task = dict(task)
                             task["_actID"] = act_id
                             if "PrizeList" not in task and module_conf.get("PrizeList"):
-                                task["PrizeList"] = module_conf.get("PrizeList")
+                                task["PrizeList"] = module_conf["PrizeList"]
                             tasks.append(task)
             if tasks:
                 return tasks, page_id
-        return None, None
+            if first_empty_page is None:
+                first_empty_page = page_id
+        return (None, None) if page_failed or first_empty_page is None else ([], first_empty_page)
 
     # -- 11. 金币抽奖（消耗金币，默认关） ------------------------------------
     def coin_lottery_draw(self, check_only: bool = False) -> Result:
@@ -1722,6 +1764,7 @@ FLOOR_PAGES = (
 )
 
 TIMER_MODULE_ID = "ZGp4ja"
+APP_TASK_ACT_ID = "Z1NRf2o"
 COIN_SIGN_ACT_ID = "Z25hHGi"
 COIN_SIGN_SCENE = "2"
 
@@ -1805,8 +1848,63 @@ class AppTasks(object):
         self.c = client
         self.log = log
         self._cache = None
+        self._floor_failures = []
 
     # ---------------- 采集 ----------------
+
+    def _query_data(node):
+        if not isinstance(node, dict):
+            raise ValueError("响应缺少业务节点")
+        if node.get("code") not in (0, "0", None):
+            raise ValueError("接口 code={}".format(node["code"]))
+        data = node.get("data")
+        if not isinstance(data, dict):
+            raise ValueError("响应缺少业务数据")
+        for key in ("retCode", "Ret", "ret"):
+            if key in data and data[key] not in (0, "0"):
+                raise ValueError("业务 {}={}".format(key, data[key]))
+        return data
+
+    def _read_tasks(self, label, query, failures, *args):
+        try:
+            return query(*args)
+        except LoginExpired:
+            raise
+        except Exception as exc:
+            failures.append(label)
+            self.log.warn("{} 查询失败：{}".format(label, redact(str(exc))))
+            return []
+
+    def _is_ready(task):
+        return (task.get("State") in (2, "2")
+                and isinstance(task.get("PrizeList"), list)
+                and any(tp == 12 and value > 0 for tp, value in _prizes(task)))
+
+    def _unique_tasks(self, tasks, act_id=APP_TASK_ACT_ID):
+        by_identity = {}
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            task_id = task.get("ID")
+            if type(task_id) not in (str, int) or not task_id:
+                continue
+            act = task.get("_actID") or task.get("ActID") or act_id
+            identity = (str(act), str(task_id))
+            previous = by_identity.get(identity)
+            if previous is None or (self._is_ready(task) and not self._is_ready(previous)):
+                by_identity[identity] = dict(task, _actID=act)
+        return list(by_identity.values())
+
+    def _with_query_status(self, result, failures, total_sources):
+        if failures:
+            result.ok = False
+            result.skipped = False
+            names = "、".join(failures)
+            if len(failures) == total_sources:
+                result.detail = "查询失败（{}）".format(names)
+            else:
+                result.detail = "部分查询失败（{}）；已查询来源：{}".format(names, result.detail)
+        return result
 
     def _floors(self, page, ids):
         node = self.c.signed(MOD_FLOOR, "GetFloors", {
@@ -1818,23 +1916,14 @@ class AppTasks(object):
         return d.get("Floors") or []
 
     def tasks(self):
-        if self._cache is not None:
-            return self._cache
-        all_tasks, seen = [], set()
-        for page, ids in FLOOR_PAGES:
-            try:
-                floors = self._floors(page, ids)
-            except Exception as exc:  # 单页失败不影响其它页
-                self.log.warn("楼层 {} 查询失败：{}".format(page, redact(str(exc))))
-                continue
-            for task in _parse_floor_tasks(floors):
-                tid = task.get("ID")
-                if not tid or tid in seen:
-                    continue
-                seen.add(tid)
-                all_tasks.append(task)
-        self._cache = all_tasks
-        return all_tasks
+        if self._cache is None:
+            all_tasks = []
+            self._floor_failures.clear()
+            for page, ids in FLOOR_PAGES:
+                all_tasks.extend(self._read_tasks("楼层 {}".format(page), self._floors,
+                                                  self._floor_failures, page, ids))
+            self._cache = self._unique_tasks(all_tasks)
+        return self._cache
 
     def _timer_tasks(self):
         node = self.c.signed(MOD_ACT_TASK, "GetTaskModules", {
@@ -1917,25 +2006,22 @@ class AppTasks(object):
     # ---------------- 模块 ----------------
 
     def app_task_claim(self, check_only: bool = False) -> Result:
-        """楼层 + 定时宝箱 + 金币连签里所有 State==2 的任务一次领完。"""
+        """领取楼层、定时宝箱和金币连签中可领的金币奖励。"""
         name = MODULE_LABELS.get("app_task_claim", "App 任务领奖")
         tasks = list(self.tasks())
-        try:
-            tasks += self._timer_tasks()
-        except Exception as exc:
-            self.log.warn("定时宝箱查询失败：{}".format(redact(str(exc))))
-        try:
-            tasks += self._coin_sign_tasks()
-        except Exception as exc:
-            self.log.warn("金币连签任务查询失败：{}".format(redact(str(exc))))
-        return self._claim_ready(tasks, name, check_only)
+        failures = list(self._floor_failures)
+        tasks.extend(self._read_tasks("定时宝箱", self._timer_tasks, failures))
+        tasks.extend(self._read_tasks("金币连签", self._coin_sign_tasks, failures))
+        result = self._claim_ready(tasks, name, check_only)
+        return self._with_query_status(result, failures, len(FLOOR_PAGES) + 2)
 
     def _pending_app_tasks(self, module, types):
-        tasks = [task for task in self.tasks()
-                 if int(task.get("State") or 0) == 1 and int(task.get("Type") or 0) in types]
-        result = Result(module, MODULE_LABELS[module], True, "待在官方 App 完成 {} 项".format(len(tasks)))
-        result.skipped = "仅查询"
-        return result
+        task_types = {str(task_type) for task_type in types}
+        pending = sum(task.get("State") in (1, "1") and str(task.get("Type")) in task_types
+                      for task in self.tasks())
+        result = Result(module, MODULE_LABELS[module], True,
+                        "待在官方 App 完成 {} 项".format(pending), skipped=True)
+        return self._with_query_status(result, self._floor_failures, len(FLOOR_PAGES))
 
     def app_task_report(self, check_only: bool = False) -> Result:
         return self._pending_app_tasks("app_task_report", BEHAVIOR_TYPES)
@@ -2846,8 +2932,245 @@ def device_daily_main(argv):
     return rc
 
 
+# --------------------------------------------------------------------------
+# 扫码登录（零抓包）
+# --------------------------------------------------------------------------
+
+PTLOGIN_APPID = "716027609"
+PTLOGIN_DAID = "383"
+QQMUSIC_OAUTH_APPID = "100497308"
+QQMUSIC_OAUTH_CALLBACK = "https://y.qq.com/portal/wx_redirect.html"
+QQMUSIC_OAUTH_REDIRECT = QQMUSIC_OAUTH_CALLBACK + "?login_type=1&surl=https://y.qq.com/"
+
+
+def _hash33(value: str, seed: int = 0) -> int:
+    """QQ 二维码状态和授权表单使用不同的初始值。"""
+    for ch in value:
+        seed = (seed * 33 + ord(ch)) & 0x7FFFFFFF
+    return seed
+
+
+def _music_oauth_code(opener, jar, redirect: str, user_agent: str) -> str:
+    """完成已在手机上确认的 QQ 音乐授权，返回一次性授权码。"""
+    from uuid import uuid4
+
+    target = urllib.parse.urlsplit(redirect)
+    if (target.scheme != "https"
+            or target.netloc not in {"ssl.ptlogin2.graph.qq.com", "ssl.ptlogin2.qq.com"}
+            or target.path != "/check_sig"):
+        raise ValueError("QQ 登录回调地址无法验证")
+    headers = {"User-Agent": user_agent, "Referer": "https://xui.ptlogin2.qq.com/"}
+    with opener.open(urllib.request.Request(redirect, headers=headers), timeout=15):
+        pass
+
+    session_key = next((item.value for item in jar if item.name == "p_skey"
+                        and item.domain.lstrip(".") == "graph.qq.com"), "")
+    if not session_key:
+        raise ValueError("QQ 互联未建立授权会话")
+
+    state = uuid4().hex
+    form = urllib.parse.urlencode({
+        "response_type": "code", "client_id": QQMUSIC_OAUTH_APPID,
+        "redirect_uri": QQMUSIC_OAUTH_REDIRECT,
+        "scope": "get_user_info,get_app_friends", "state": state,
+        "switch": "", "from_ptlogin": "1", "src": "1", "update_auth": "1",
+        "openapi": "1010_1030", "g_tk": _hash33(session_key, 5381),
+        "auth_time": int(time.time() * 1000), "ui": str(uuid4()),
+    }).encode("ascii")
+    authorize = "https://graph.qq.com/oauth2.0/authorize"
+    request = urllib.request.Request(authorize, data=form, headers={
+        "User-Agent": user_agent, "Origin": "https://graph.qq.com", "Referer": authorize,
+    })
+    with opener.open(request, timeout=15) as response:
+        location = response.headers.get("Location", "")
+    callback = urllib.parse.urlsplit(location)
+    if callback._replace(query="", fragment="").geturl() != QQMUSIC_OAUTH_CALLBACK:
+        raise ValueError("QQ 互联未返回音乐授权回调，请确认手机授权结果")
+    params = urllib.parse.parse_qs(callback.query)
+    if params.get("state") != [state] or len(params.get("code", [])) != 1:
+        raise ValueError("QQ 音乐授权回调校验失败")
+    return params["code"][0]
+
+
+def _exchange_music_code(opener, code: str, user_agent: str) -> Account:
+    payload = {"comm": {"ct": 24, "cv": 0, "tmeLoginType": 2}, "req_1": {
+        "module": "QQConnectLogin.LoginServer", "method": "QQLogin", "param": {"code": code},
+    }}
+    request = urllib.request.Request(
+        "https://u.y.qq.com/cgi-bin/musicu.fcg", data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": user_agent,
+                 "Origin": "https://y.qq.com", "Referer": "https://y.qq.com/"},
+    )
+    with opener.open(request, timeout=15) as response:
+        result = json.load(response)
+    node = result.get("req_1") or {}
+    if result.get("code") != 0 or node.get("code") != 0:
+        status = node.get("code", result.get("code"))
+        raise ValueError("QQ 音乐未发放凭证（状态 {}）".format(status if isinstance(status, int) else "未知"))
+    data = node.get("data") or {}
+    uin = str(data.get("musicid") or "")
+    key = data.get("musickey") or ""
+    if not re.fullmatch(r"[1-9][0-9]{4,14}", uin) or not re.fullmatch(r"Q_H_L_[A-Za-z0-9_+=/-]{14,}", key):
+        raise ValueError("QQ 音乐登录返回的凭证格式异常")
+    return Account(uin=uin, key=key)
+
+
+def _update_ck_file(path: Path, account: Account) -> None:
+    """替换同一账号的凭证，保留其他账号、备注及注释。"""
+    from tempfile import NamedTemporaryFile
+
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        lines = []
+    updated = []
+    replaced = False
+    for line in lines:
+        parsed = _split_ck_line(line)
+        if not parsed or parsed[1].lstrip("oO0") != account.uin:
+            updated.append(line)
+        elif not replaced:
+            fields = [parsed[0], account.uin, account.key] if parsed[0] else [account.uin, account.key]
+            updated.append("#".join(fields))
+            replaced = True
+    if not replaced:
+        updated.append("{}#{}".format(account.uin, account.key))
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write("\n".join(updated) + "\n")
+            stream.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def login_cmd(argv=None) -> int:
+    """扫码登录并写入 ck.txt。无需抓包、无需模拟器。
+
+    用法： python QQ音乐签到.py login [--timeout 300]
+    """
+    import http.cookiejar
+
+    class KeepRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+        def http_error_302(self, req, fp, code, msg, headers):
+            return fp
+
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    ap = argparse.ArgumentParser(description="QQ音乐扫码登录，获取 qm_keyst")
+    ap.add_argument("--timeout", type=int, default=300, help="等待扫码的秒数（默认 300）")
+    ap.add_argument("--out", default="", help="二维码图片保存路径（默认 data/login_qr.png）")
+    a = ap.parse_args(argv)
+    if a.timeout <= 0:
+        ap.error("--timeout 必须为正整数")
+
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), KeepRedirect())
+
+    def get(url, referer="https://y.qq.com/"):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": ua, "Referer": referer,
+            "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9"})
+        try:
+            with opener.open(req, timeout=15) as r:
+                return r.read()
+        except Exception:
+            return b""
+
+    def cookie(name):
+        for c in cj:
+            if c.name == name and c.value:
+                return c.value
+        return ""
+
+    def poll_url(token):
+        return ("https://ssl.ptlogin2.qq.com/ptqrlogin?u1=%s&ptqrtoken=%s&ptredirect=0"
+                "&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-%s&js_ver=20110301"
+                "&js_type=1&login_sig=&pt_uistyle=40&aid=%s&daid=%s"
+                "&pt_3rd_aid=100497308&has_onekey=1"
+                % (urllib.parse.quote("https://graph.qq.com/oauth2.0/login_jump", safe=""),
+                   token, int(time.time() * 1000), PTLOGIN_APPID, PTLOGIN_DAID))
+
+    show = ("https://ssl.ptlogin2.qq.com/ptqrshow?appid=%s&e=2&l=M&s=3&d=200&v=4"
+            "&t=%s&daid=%s&pt_3rd_aid=100497308"
+            % (PTLOGIN_APPID, time.time(), PTLOGIN_DAID))
+
+    out = Path(a.out) if a.out else (data_dir() / "login_qr.png")
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    def refresh_qr():
+        png = get(show)
+        qrsig = cookie("qrsig")
+        if png[:8] != b"\x89PNG\r\n\x1a\n" or not qrsig:
+            return None
+        out.write_bytes(png)
+        return qrsig
+
+    qrsig = refresh_qr()
+    if not qrsig:
+        print("获取二维码失败，请检查网络后重试")
+        return 1
+    print("二维码已保存：{}".format(out))
+    print("请用手机 QQ 扫描该二维码，并在手机上点确认登录（{} 秒内有效，过期会自动刷新）"
+          .format(a.timeout))
+
+    deadline = time.time() + a.timeout
+    redirect = ""
+    last_tip = ""
+    while time.time() < deadline:
+        body = get(poll_url(_hash33(qrsig)), referer="https://y.qq.com/").decode("utf-8", "replace")
+        m = re.search(r"ptuiCB\('(\d+)','[^']*','([^']*)','[^']*','([^']*)'", body)
+        if not m:
+            time.sleep(2)
+            continue
+        code, url, msg = m.group(1), m.group(2), m.group(3)
+        if code == "0":
+            redirect = url
+            break
+        if code == "65":
+            qrsig_new = refresh_qr()
+            if qrsig_new:
+                qrsig = qrsig_new
+                print("二维码已刷新：{}".format(out))
+        elif code == "67" and last_tip != "67":
+            print("已扫描，请在手机上确认登录…")
+            last_tip = "67"
+        time.sleep(2)
+    else:
+        print("等待超时，未完成登录（可重跑 login 换新二维码）")
+        return 1
+
+    stage = "QQ 互联授权"
+    try:
+        code = _music_oauth_code(opener, cj, redirect, ua)
+        stage = "QQ 音乐凭证交换"
+        account = _exchange_music_code(opener, code, ua)
+        stage = "新凭证在线校验"
+        directory = data_dir()
+        client = QMClient(account, directory, log=SilentLog(), fresh=True)
+        valid, _ = client.verify()
+        if not valid:
+            print("新凭证未通过在线校验，已保留旧配置")
+            return 1
+        stage = "保存账号"
+        _update_ck_file(directory / "ck.txt", account)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, QMError) as exc:
+        print("{}失败（{}），已保留旧配置".format(stage, type(exc).__name__))
+        return 1
+    print("登录完成，账号 {} 的新凭证已通过在线校验并保存。".format(mask(account.uin)))
+    return 0
+
+
 if __name__ == "__main__":
     mode = sys.argv[1:2]
+    if mode == ["login"]:
+        sys.exit(login_cmd(sys.argv[2:]))
     if mode == ["device"]:
         sys.exit(device_main(sys.argv[2:]))
     if mode == ["device-daily"]:
