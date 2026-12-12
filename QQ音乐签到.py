@@ -81,6 +81,7 @@ NICK_RE = re.compile(r"[\x00-\x1f]")
 DEFAULT_MODULES = {
     "fan_tasks": False,          # 按需查询所有歌手的任务进度
     "fan_guard": True,           # 已拥有的乐迷勋章每日守护
+    "fan_auto": True,            # 乐迷免费任务自动上报（分享/浏览/日历/点赞/AI角色）
     "task_center_sign": True,    # 任务中心每日签到（成长值）
     "vip_sign": True,            # 福利站每日签到
     "coupon": True,              # 星愿礼券
@@ -99,6 +100,7 @@ DEFAULT_MODULES = {
 
 MODULE_LABELS = {
     "fan_guard": "乐迷每日守护",
+    "fan_auto": "乐迷任务自动",
     "fan_tasks": "乐迷任务进度",
     "task_center_sign": "任务中心签到",
     "vip_sign": "福利站签到",
@@ -119,7 +121,7 @@ MODULE_LABELS = {
 # 尽力而为模块：失败只记「警告」，不把整号判失败（避免青龙误报警）
 # 这些是额外福利（礼券/好礼/抽奖/里程碑/旅程），有就领、没有或需资格就跳过。
 OPTIONAL_MODULES = {
-    "coupon", "incentives", "month_milestone", "monthly_gift", "vip_lottery",
+    "coupon", "incentives", "month_milestone", "monthly_gift", "vip_lottery", "fan_auto",
 }
 
 
@@ -1049,6 +1051,24 @@ MOD_FLOOR = "music.activeCenter.FloorManagerSvr"
 MOD_ACT_TASK = "music.activeCenter.ActTaskNewSvr"
 MOD_COIN_LOTTERY = "music.actCenter.CoinLotterySvr"
 
+# 乐迷勋章（h5 勋章页同源签名通道，纯 HTTP 可上报完成）
+MOD_FAN_TASK = "music.medalHall.MedalTaskSrv"
+MOD_FAN_RANK = "music.medalHall.MedalRankListSrv"
+MOD_FAN_PRAISE = "music.medalHall.MedalAppreciationSrv"
+MOD_AI_ROLE = "music.aiPlayerCompanion.AiPlayerCompanionRoleSrv"
+
+# 乐迷任务里可直接用 CgiReportCondition(TaskType) 上报完成的免费类型
+# 实测：仅这几个类型带「空 ExtInfoStr」上报即可完成（分享/浏览/日历）；
+# receive_medal / song_reward / mp_reward_light 等需额外 ExtInfo 参数，纯 HTTP 不做。
+FAN_REPORTABLE = (
+    "share_song", "share_medal", "page_browsed", "page_browsed_qq_group",
+    "calendar_reminder",
+)
+# 需要专用接口的类型
+FAN_AI_ROLE = "set_medal_role_ai_player_singer"
+FAN_PRAISE = "medal_praised_singer"
+FAN_AI_ROLE_ID = 204            # SelectAiRole 默认 AI 歌手角色
+
 # 星愿赛季默认 seasonID：ListStarWishTask 偶尔回 seasonID=0/空，但那不代表
 # 「本赛季未开放」；ref 版底稿用 `or 7` 兜底，同账号同一天能正常查到券与激励档位。
 DEFAULT_SEASON = 7
@@ -1241,6 +1261,133 @@ class Tasks:
         detail = "共 {} 枚，已守护 {}，本次守护 {}，待守护 {}，未关注 {}，失败 {}".format(
             len(medals), done, signed, pending, unfollowed, failed)
         return Result(key, MODULE_LABELS[key], not failed, detail, skipped=not signed and not failed)
+
+    # -- 乐迷任务自动完成（纯 HTTP 上报）-------------------------------------
+    def _fan_report(self, mid, ttype, ext=""):
+        """CgiReportCondition 上报一条免费任务。未关注歌手抛 44005。
+
+        只传 TaskType + MedalID：多传空的 GroupKeyType/ExtInfoStr 会被服务端判 10014。
+        """
+        param = {"TaskType": ttype, "MedalID": mid}
+        if ext:
+            param["ExtInfoStr"] = ext
+        self.c.signed(MOD_FAN_TASK, "CgiReportCondition", param)
+
+    def _fan_task_list(self, mid):
+        detail = _data(self.c.signed(MOD_FAN_TASK, "GetTaskList", {"From": 1, "MedalID": mid}))
+        tasks = []
+        for g in (detail.get("Detail") or []):
+            if isinstance(g, dict):
+                tasks.extend(t for t in (g.get("TaskList") or []) if isinstance(t, dict))
+        return tasks
+
+    def _fan_praise(self, mid, need=3):
+        """点赞任务：取全球总榜用户，逐个 PraiseMedal，最多点 12 个。"""
+        if getattr(self, "_praise_capped", False):
+            return 0
+        data = _data(self.c.signed(MOD_FAN_RANK, "GetRankTabDetail", {
+            "MedalID": mid, "TabID": 1, "FirstPageSize": 20, "From": 1, "Target": "",
+        }))
+        items = ((data.get("Detail") or {}).get("ItemList")) or []
+        done = 0
+        for item in items:
+            enc = item.get("ItemID") or item.get("EncUin")
+            if not enc:
+                continue
+            try:
+                self.c.signed(MOD_FAN_PRAISE, "PraiseMedal",
+                              {"From": 1, "Oper": 1, "MedalID": mid, "EncUin": enc})
+                done += 1
+                sleep(0.1)
+            except QMError as e:
+                if getattr(e, "code", None) in (10009, "10009"):
+                    self._praise_capped = True     # 账号级「点过很多赞」，本次运行不再点
+                    break
+                continue
+            if done >= max(need, 3) + 6:
+                break
+        return done
+
+    def _fan_finish(self, mid, task):
+        """按任务自身的 ExtInfoStr / 次数完成一条乐迷任务（尽力一次）。"""
+        ty = str(task.get("TaskType") or "")
+        if ty in ("share_song", "share_medal"):
+            need = 1
+            try:
+                need = max(1, int(task.get("TotalTimes") or 1) - int(task.get("AchievedTimes") or 0))
+            except (TypeError, ValueError):
+                need = 1
+            ext = task.get("ExtInfoStr") or "{}"
+            for _ in range(min(need, 12)):
+                self._fan_report(mid, ty, ext)
+                sleep(0.12)
+        elif ty in FAN_REPORTABLE:
+            ext = (task.get("ExtInfoStr") or "{}").replace("{medalID}", mid)
+            self._fan_report(mid, ty, ext)
+        elif ty == FAN_AI_ROLE:
+            self.c.signed(MOD_AI_ROLE, "SelectAiRole",
+                          {"roleId": FAN_AI_ROLE_ID, "bizID": mid})
+        elif ty == FAN_PRAISE:
+            self._fan_praise(mid)
+
+    def fan_auto(self, check_only: bool = False) -> Result:
+        key = "fan_auto"
+        medals = self._fan_medals()
+        handled = done = notdone = unfollowed = failed = unsupported = 0
+        gained = 0
+        budget = env_int("QQMUSIC_FAN_BUDGET", 300)
+        started = time.time()
+        for mid, singer in medals.items():
+            if budget and time.time() - started > budget:
+                self.log("乐迷任务", "已达 {}s 时间预算，提前结束（其余勋章下次再跑）".format(budget))
+                break
+            try:
+                tasks = self._fan_task_list(mid)
+                pending = [t for t in tasks if str(t.get("Status")) != "2"]
+                if not pending:
+                    continue
+                todo = [t for t in pending if str(t.get("TaskType") or "") in FAN_REPORTABLE
+                        or str(t.get("TaskType") or "") in (FAN_AI_ROLE, FAN_PRAISE)]
+                unsupported += len(pending) - len(todo)
+                if not todo or check_only:
+                    continue
+                handled += 1
+                for task in todo:
+                    try:
+                        self._fan_finish(mid, task)
+                    except LoginExpired:
+                        raise
+                    except QMError as exc:
+                        if exc.code == CODE_FAN_SINGER_NOT_FOLLOWED:
+                            raise
+                        failed += 1
+                after = {str(t.get("TaskID")): t for t in self._fan_task_list(mid)}
+                done_here = 0
+                for task in todo:
+                    hit = after.get(str(task.get("TaskID")))
+                    if hit and str(hit.get("Status")) == "2":
+                        done_here += 1
+                        try:
+                            gained += int(task.get("AwardFanValue") or 0)
+                        except (TypeError, ValueError):
+                            pass
+                done += done_here
+                notdone += len(todo) - done_here
+                if getattr(self.log, "debug_enabled", False):
+                    self.log("乐迷任务", "{}：完成 {}/{}，累计 {}+{}".format(
+                        singer, done_here, len(todo), done, gained))
+            except LoginExpired:
+                raise
+            except QMError as exc:
+                if exc.code == CODE_FAN_SINGER_NOT_FOLLOWED:
+                    unfollowed += 1
+                    continue
+                self.log("乐迷任务", "{}：{}".format(singer, redact(exc)[:100]))
+                failed += 1
+        detail = "{} 枚勋章，处理 {} 枚，完成 {} 条任务，乐迷值 +{}，未完成 {}，未关注 {}，失败 {}，其余需 App {}".format(
+            len(medals), handled, done, gained, notdone, unfollowed, failed, unsupported)
+        return Result(key, MODULE_LABELS[key], True, detail,
+                      gained=gained, skipped=not done)
 
     # -- 1. 任务中心每日签到 -------------------------------------------------
     def task_center_sign(self, check_only: bool = False) -> Result:
@@ -2228,6 +2375,7 @@ from pathlib import Path
 # 执行顺序：签到在前，领奖在后（有的奖励要求当天已签）
 MODULE_ORDER = [
     "fan_guard",
+    "fan_auto",
     "fan_tasks",
     "app_task_claim",
     "app_task_report",
