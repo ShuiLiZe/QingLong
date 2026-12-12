@@ -1852,6 +1852,7 @@ class AppTasks(object):
 
     # ---------------- 采集 ----------------
 
+    @staticmethod
     def _query_data(node):
         if not isinstance(node, dict):
             raise ValueError("响应缺少业务节点")
@@ -1875,6 +1876,7 @@ class AppTasks(object):
             self.log.warn("{} 查询失败：{}".format(label, redact(str(exc))))
             return []
 
+    @staticmethod
     def _is_ready(task):
         return (task.get("State") in (2, "2")
                 and isinstance(task.get("PrizeList"), list)
@@ -1895,7 +1897,8 @@ class AppTasks(object):
                 by_identity[identity] = dict(task, _actID=act)
         return list(by_identity.values())
 
-    def _with_query_status(self, result, failures, total_sources):
+    @staticmethod
+    def _with_query_status(result, failures, total_sources):
         if failures:
             result.ok = False
             result.skipped = False
