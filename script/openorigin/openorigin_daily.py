@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 # cron: 15 8 * * *
 # new Env('OpenOrigin 每日任务');
-"""青龙依赖 requests、playwright，以及 Chromium（python -m playwright install chromium）。
+"""青龙 Alpine 依赖 requests、selenium 和配套的 chromium、chromedriver。
+其他环境可以用 playwright 和 Chromium（python -m playwright install chromium）。
 OPENORIGIN_COOKIE：GitHub 授权后 openorigin.link 首页请求的 Cookie 值。
 本机有 EGO 时可用 --ego 直接复用 GitHub 登录，无需填写 Cookie。
 默认签到并通过网页完成在线时长和浏览他人帖子任务，最后重新读取任务和奖励。
@@ -12,10 +13,12 @@ OPENORIGIN_BROWSER_CHANNEL=chrome 可改用已安装的 Chrome。OPENORIGIN_READ
 import argparse
 import os
 import re
+import shutil
 import sys
 from collections import deque
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from importlib.util import find_spec
 from time import monotonic
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -206,7 +209,7 @@ def topics(session, preferred):
         number += 1
 
 
-def browse(page, session, initial, preferred, deadline):
+def browse(session, initial, preferred, deadline, open_article, scroll_article, wait):
     progress = initial
     articles = topics(session, preferred)
     visited = deque(maxlen=15)
@@ -233,35 +236,22 @@ def browse(page, session, initial, preferred, deadline):
             else:
                 visited.rotate(-1)
                 url = visited[0]
-            page.goto(url, wait_until='domcontentloaded', timeout=30000)
-            if not page.locator('meta[name="xp-member"]').count():
-                raise ValueError('浏览器打开的页面缺少登录标记。')
-            reading = page.locator('[data-xp-reading]').first
-            if not reading.count():
-                next_article = now + 8
-                body = None
-                page.wait_for_timeout(1000)
+            body = open_article(url)
+            if body is None:
+                next_article = monotonic() + 8
+                wait(1)
                 continue
-            body = reading
-            body.scroll_into_view_if_needed(timeout=8000)
-            page.bring_to_front()
             next_article = monotonic() + 120
         if body is not None:
-            # Scroll the actual article at reading pace; the site's own timer calculates eligible time.
-            box = body.bounding_box()
-            if box and box['y'] + box['height'] > 360:
-                page.mouse.wheel(0, 180)
-            elif box:
-                body.scroll_into_view_if_needed(timeout=8000)
-        page.wait_for_timeout(max(1, min(15000, int((deadline - monotonic()) * 1000))))
+            scroll_article(body)
+        wait(max(0.001, min(15, deadline - monotonic())))
 
 
-def run_browser_tasks(session, initial, preferred, wait_minutes):
+def run_playwright(session, initial, preferred, wait_minutes, cookies, channel):
     try:
         from playwright.sync_api import Error, sync_playwright
     except ImportError:
-        raise ValueError('请在青龙 Python 依赖安装 playwright，再安装 Chromium。') from None
-    channel = os.getenv('OPENORIGIN_BROWSER_CHANNEL', '').strip()
+        raise ValueError('请安装 Playwright 和 Chromium，或安装 Selenium 和配套的系统 Chromium。') from None
     try:
         with sync_playwright() as pw:
             try:
@@ -273,14 +263,101 @@ def run_browser_tasks(session, initial, preferred, wait_minutes):
             try:
                 context = browser.new_context(viewport={'width': 1200, 'height': 800})
                 context.add_cookies([{'name': c.name, 'value': c.value, 'url': SITE + (c.path or '/'), 'secure': True}
-                                     for c in session.cookies if c.domain.lstrip('.') == 'openorigin.link'])
+                                     for c in cookies])
                 page = context.new_page()
-                browse(page, session, initial, preferred, monotonic() + wait_minutes * 60)
+
+                def open_article(url):
+                    page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                    if not page.locator('meta[name="xp-member"]').count():
+                        raise ValueError('浏览器打开的页面缺少登录标记。')
+                    article = page.locator('[data-xp-reading]').first
+                    if not article.count():
+                        return None
+                    article.scroll_into_view_if_needed(timeout=8000)
+                    page.bring_to_front()
+                    return article
+
+                def scroll_article(article):
+                    box = article.bounding_box()
+                    if box and box['y'] + box['height'] > 360:
+                        page.mouse.wheel(0, 180)
+                    elif box:
+                        article.scroll_into_view_if_needed(timeout=8000)
+
+                browse(session, initial, preferred, monotonic() + wait_minutes * 60,
+                       open_article, scroll_article, lambda seconds: page.wait_for_timeout(seconds * 1000))
             finally:
                 browser.close()
     except Error as exc:
         summary = str(exc).splitlines()[0][:320]
         raise ValueError('浏览器运行失败：' + summary) from None
+
+
+def run_system_chromium(session, initial, preferred, wait_minutes, cookies, chromium, chromedriver):
+    from time import sleep
+
+    try:
+        from selenium import webdriver
+        from selenium.common.exceptions import WebDriverException
+        from selenium.webdriver.chrome.service import Service
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.by import By
+    except ImportError:
+        raise ValueError('检测到系统 Chromium 和 ChromeDriver，请安装 Selenium。') from None
+
+    options = webdriver.ChromeOptions()
+    options.binary_location = chromium
+    options.page_load_strategy = 'eager'
+    for flag in ('--headless', '--window-size=1200,800', '--disable-dev-shm-usage'):
+        options.add_argument(flag)
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        options.add_argument('--no-sandbox')
+
+    scroll_into_view = 'arguments[0].scrollIntoView({block:"center"})'
+    try:
+        with webdriver.Chrome(service=Service(chromedriver), options=options) as browser:
+            browser.set_page_load_timeout(30)
+            browser.get(SITE + '/')
+            if not browser.current_url.startswith(SITE + '/'):
+                raise ValueError('浏览器打开本站首页时跳转到了其他站点。')
+            for cookie in cookies:
+                browser.add_cookie({'name': cookie.name, 'value': cookie.value,
+                                    'path': cookie.path or '/', 'secure': True})
+
+            def open_article(url):
+                browser.get(url)
+                if not browser.find_elements(By.CSS_SELECTOR, 'meta[name="xp-member"]'):
+                    raise ValueError('浏览器打开的页面缺少登录标记。')
+                articles = browser.find_elements(By.CSS_SELECTOR, '[data-xp-reading]')
+                if not articles:
+                    return None
+                browser.switch_to.window(browser.current_window_handle)
+                browser.execute_script(scroll_into_view, articles[0])
+                return articles[0]
+
+            def scroll_article(article):
+                bottom = browser.execute_script('return arguments[0].getBoundingClientRect().bottom', article)
+                if bottom > 360:
+                    ActionChains(browser).scroll_by_amount(0, 180).perform()
+                else:
+                    browser.execute_script(scroll_into_view, article)
+
+            browse(session, initial, preferred, monotonic() + wait_minutes * 60,
+                   open_article, scroll_article, sleep)
+    except WebDriverException as exc:
+        summary = (exc.msg or type(exc).__name__).splitlines()[0][:320]
+        raise ValueError('浏览器运行失败：' + summary) from None
+
+
+def run_browser_tasks(session, initial, preferred, wait_minutes):
+    cookies = [cookie for cookie in session.cookies if cookie.domain.lstrip('.') == 'openorigin.link']
+    channel = os.getenv('OPENORIGIN_BROWSER_CHANNEL', '').strip()
+    chromium = shutil.which('chromium') or shutil.which('chromium-browser')
+    chromedriver = shutil.which('chromedriver')
+    if not channel and chromium and chromedriver and find_spec('selenium') is not None:
+        run_system_chromium(session, initial, preferred, wait_minutes, cookies, chromium, chromedriver)
+    else:
+        run_playwright(session, initial, preferred, wait_minutes, cookies, channel)
 
 
 EGO_SCRIPT = r'''
@@ -385,7 +462,6 @@ if (!options.check) await task.finish({keep:[]});
 
 def run_ego(wait_minutes, check_only):
     import json
-    import shutil
     import subprocess
     import tempfile
     from pathlib import Path
