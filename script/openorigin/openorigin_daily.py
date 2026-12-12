@@ -2,25 +2,17 @@
 # -*- coding: utf-8 -*-
 # cron: 15 8 * * *
 # new Env('OpenOrigin 每日任务');
-"""青龙 Alpine 依赖 requests、selenium 和配套的 chromium、chromedriver。
-其他环境可以用 playwright 和 Chromium（python -m playwright install chromium）。
-OPENORIGIN_COOKIE：GitHub 授权后 openorigin.link 首页请求的 Cookie 值。
-本机有 EGO 时可用 --ego 直接复用 GitHub 登录，无需填写 Cookie。
-默认签到并通过网页完成在线时长和浏览他人帖子任务，最后重新读取任务和奖励。
---check-only 只查询，--online 兼容旧命令，--wait-minutes 默认 110 分钟。青龙任务超时请留足时间。
-OPENORIGIN_BROWSER_CHANNEL=chrome 可改用已安装的 Chrome。OPENORIGIN_READ_URL 可指定首篇文章。
+"""青龙依赖 requests，从环境变量 OPENORIGIN_COOKIE 读取本站登录 Cookie。
+默认执行每日访问和签到，并显示账户页的在线和阅读进度。
+--check-only 只查询。本机可单独使用 --ego 模式。
 """
 import argparse
 import os
 import re
 import shutil
 import sys
-from collections import deque
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from importlib.util import find_spec
-from time import monotonic
-from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 
@@ -28,7 +20,7 @@ SITE = 'https://openorigin.link'
 TIMEOUT = (8, 20)
 NAMES = {'online': '在线', 'read': '阅读'}
 UNITS = {'online': '分钟', 'read': '篇'}
-TASK_PAGES = (('/account?view=wallet', ('online', 'read')),) 
+TASK_PAGES = (('/account?view=wallet', ('online', 'read')),)
 VOID_TAGS = set('area base br col embed hr img input link meta param source track wbr'.split())
 PAIR = re.compile(r'(\d+)\s*/\s*(\d+)')
 
@@ -53,8 +45,6 @@ class SitePage(HTMLParser):
         self.form = None
         self.stack = []
         self.tasks = {}
-        self.articles = []
-        self.list_pages = []
         self.feed(markup)
         self.close()
 
@@ -72,13 +62,6 @@ class SitePage(HTMLParser):
             self.form = {}
         if tag == 'input' and self.form is not None:
             self.form[a.get('name')] = a.get('value', '')
-        if tag == 'a' and a.get('href'):
-            if 'data-topic-link' in a:
-                article = article_url(urljoin(SITE + '/', a['href']))
-                if article:
-                    self.articles.append(article)
-            elif re.fullmatch(r'/?\?view=list&url=[1-9]\d*', a['href']):
-                self.list_pages.append(int(parse_qs(urlsplit(a['href']).query)['url'][0]))
         if tag not in VOID_TAGS:
             _, kind, field = self.stack[-1] if self.stack else ('', None, None)
             if 'data-xp-task' in a:
@@ -106,15 +89,6 @@ class SitePage(HTMLParser):
                 if self.stack[index][0] == tag:
                     del self.stack[index:]
                     break
-
-
-def article_url(url):
-    u = urlsplit(url)
-    ids = parse_qs(u.query).get('id', [])
-    if ((u.scheme, u.netloc, u.path) == ('https', 'openorigin.link', '/msg')
-            and len(ids) == 1 and re.fullmatch(r'[1-9][0-9]*', ids[0])):
-        return SITE + '/msg?id=' + ids[0]
-    return None
 
 
 def read_page(session, path):
@@ -183,181 +157,10 @@ def read_progress(session):
     return result
 
 
-def report(progress, previous=None):
+def report(progress):
     for kind, label in NAMES.items():
         row = progress[kind]
-        if previous is None or previous.get(kind) != row:
-            currency = 'O币' if kind in ('online', 'read') else '分'
-            print(f'{label}：{row.count}/{row.goal} {UNITS[kind]}，已得 {row.earned}/{row.limit} {currency}', flush=True)
-
-
-def topics(session, preferred):
-    seen = set()
-    if preferred:
-        seen.add(preferred)
-        yield preferred
-    number = 1
-    for _ in range(100):
-        path = '/?view=list' + (f'&url={number}' if number > 1 else '')
-        listing = read_page(session, path)
-        for url in listing.articles:
-            if url not in seen:
-                seen.add(url)
-                yield url
-        if number + 1 not in listing.list_pages:
-            return
-        number += 1
-
-
-def browse(session, initial, preferred, deadline, open_article, scroll_article, wait):
-    progress = initial
-    articles = topics(session, preferred)
-    visited = deque(maxlen=15)
-    next_refresh = monotonic()
-    next_article = 0
-    body = None
-    while monotonic() < deadline:
-        now = monotonic()
-        if now >= next_refresh:
-            fresh = read_progress(session)
-            report(fresh, progress)
-            progress = fresh
-            if all(row.complete for row in fresh.values()):
-                return
-            next_refresh = now + 45
-        if now >= next_article:
-            more_posts = progress['read'].count < progress['read'].goal
-            # Once post-based tasks are satisfied, continue reading articles already visited.
-            if more_posts or not visited:
-                url = next(articles, None)
-                if url is None:
-                    raise ValueError('公开列表中的帖子已浏览完，剩余进度尚未达到目标。')
-                visited.append(url)
-            else:
-                visited.rotate(-1)
-                url = visited[0]
-            body = open_article(url)
-            if body is None:
-                next_article = monotonic() + 8
-                wait(1)
-                continue
-            next_article = monotonic() + 120
-        if body is not None:
-            scroll_article(body)
-        wait(max(0.001, min(15, deadline - monotonic())))
-
-
-def run_playwright(session, initial, preferred, wait_minutes, cookies, channel):
-    try:
-        from playwright.sync_api import Error, sync_playwright
-    except ImportError:
-        raise ValueError('请安装 Playwright 和 Chromium，或安装 Selenium 和配套的系统 Chromium。') from None
-    try:
-        with sync_playwright() as pw:
-            try:
-                browser = pw.chromium.launch(headless=True, **({'channel': channel} if channel else {}))
-            except Error:
-                if channel:
-                    raise
-                browser = pw.chromium.launch(channel='chrome', headless=True)
-            try:
-                context = browser.new_context(viewport={'width': 1200, 'height': 800})
-                context.add_cookies([{'name': c.name, 'value': c.value, 'url': SITE + (c.path or '/'), 'secure': True}
-                                     for c in cookies])
-                page = context.new_page()
-
-                def open_article(url):
-                    page.goto(url, wait_until='domcontentloaded', timeout=30000)
-                    if not page.locator('meta[name="xp-member"]').count():
-                        raise ValueError('浏览器打开的页面缺少登录标记。')
-                    article = page.locator('[data-xp-reading]').first
-                    if not article.count():
-                        return None
-                    article.scroll_into_view_if_needed(timeout=8000)
-                    page.bring_to_front()
-                    return article
-
-                def scroll_article(article):
-                    box = article.bounding_box()
-                    if box and box['y'] + box['height'] > 360:
-                        page.mouse.wheel(0, 180)
-                    elif box:
-                        article.scroll_into_view_if_needed(timeout=8000)
-
-                browse(session, initial, preferred, monotonic() + wait_minutes * 60,
-                       open_article, scroll_article, lambda seconds: page.wait_for_timeout(seconds * 1000))
-            finally:
-                browser.close()
-    except Error as exc:
-        summary = str(exc).splitlines()[0][:320]
-        raise ValueError('浏览器运行失败：' + summary) from None
-
-
-def run_system_chromium(session, initial, preferred, wait_minutes, cookies, chromium, chromedriver):
-    from time import sleep
-
-    try:
-        from selenium import webdriver
-        from selenium.common.exceptions import WebDriverException
-        from selenium.webdriver.chrome.service import Service
-        from selenium.webdriver.common.action_chains import ActionChains
-        from selenium.webdriver.common.by import By
-    except ImportError:
-        raise ValueError('检测到系统 Chromium 和 ChromeDriver，请安装 Selenium。') from None
-
-    options = webdriver.ChromeOptions()
-    options.binary_location = chromium
-    options.page_load_strategy = 'eager'
-    for flag in ('--headless', '--window-size=1200,800', '--disable-dev-shm-usage'):
-        options.add_argument(flag)
-    if hasattr(os, 'geteuid') and os.geteuid() == 0:
-        options.add_argument('--no-sandbox')
-
-    scroll_into_view = 'arguments[0].scrollIntoView({block:"center"})'
-    try:
-        with webdriver.Chrome(service=Service(chromedriver), options=options) as browser:
-            browser.set_page_load_timeout(30)
-            browser.get(SITE + '/')
-            if not browser.current_url.startswith(SITE + '/'):
-                raise ValueError('浏览器打开本站首页时跳转到了其他站点。')
-            for cookie in cookies:
-                browser.add_cookie({'name': cookie.name, 'value': cookie.value,
-                                    'path': cookie.path or '/', 'secure': True})
-
-            def open_article(url):
-                browser.get(url)
-                if not browser.find_elements(By.CSS_SELECTOR, 'meta[name="xp-member"]'):
-                    raise ValueError('浏览器打开的页面缺少登录标记。')
-                articles = browser.find_elements(By.CSS_SELECTOR, '[data-xp-reading]')
-                if not articles:
-                    return None
-                browser.switch_to.window(browser.current_window_handle)
-                browser.execute_script(scroll_into_view, articles[0])
-                return articles[0]
-
-            def scroll_article(article):
-                bottom = browser.execute_script('return arguments[0].getBoundingClientRect().bottom', article)
-                if bottom > 360:
-                    ActionChains(browser).scroll_by_amount(0, 180).perform()
-                else:
-                    browser.execute_script(scroll_into_view, article)
-
-            browse(session, initial, preferred, monotonic() + wait_minutes * 60,
-                   open_article, scroll_article, sleep)
-    except WebDriverException as exc:
-        summary = (exc.msg or type(exc).__name__).splitlines()[0][:320]
-        raise ValueError('浏览器运行失败：' + summary) from None
-
-
-def run_browser_tasks(session, initial, preferred, wait_minutes):
-    cookies = [cookie for cookie in session.cookies if cookie.domain.lstrip('.') == 'openorigin.link']
-    channel = os.getenv('OPENORIGIN_BROWSER_CHANNEL', '').strip()
-    chromium = shutil.which('chromium') or shutil.which('chromium-browser')
-    chromedriver = shutil.which('chromedriver')
-    if not channel and chromium and chromedriver and find_spec('selenium') is not None:
-        run_system_chromium(session, initial, preferred, wait_minutes, cookies, chromium, chromedriver)
-    else:
-        run_playwright(session, initial, preferred, wait_minutes, cookies, channel)
+        print(f'{label}：{row.count}/{row.goal} {UNITS[kind]}，已得 {row.earned}/{row.limit} O币', flush=True)
 
 
 EGO_SCRIPT = r'''
@@ -481,7 +284,6 @@ def run_ego(wait_minutes, check_only):
 
 def main():
     parser = argparse.ArgumentParser(description='OpenOrigin 每日任务')
-    parser.add_argument('--online', action='store_true', help='兼容旧参数，默认执行在线等每日任务')
     parser.add_argument('--check-only', action='store_true', help='只读核查在线与阅读任务、奖励和签到')
     parser.add_argument('--ego', action='store_true', help='在本机复用 EGO 浏览器中的本站 GitHub 会话')
     parser.add_argument('--wait-minutes', type=int, default=110, help='浏览任务最长运行分钟数（默认 110）')
@@ -491,10 +293,6 @@ def main():
     if args.ego:
         run_ego(args.wait_minutes, args.check_only)
         return
-    raw = os.getenv('OPENORIGIN_READ_URL', '').strip()
-    preferred = article_url(raw) if raw else None
-    if raw and not preferred:
-        raise ValueError('OPENORIGIN_READ_URL 必须是本站 /msg?id=数字 的帖子地址。')
     cookie = os.getenv('OPENORIGIN_COOKIE', '').strip()
     if not cookie or '\n' in cookie or '\r' in cookie or cookie.lower().startswith('cookie:'):
         raise ValueError('请设置 OPENORIGIN_COOKIE，填本站请求中的 Cookie 值。')
@@ -508,19 +306,12 @@ def main():
             raise ValueError('OPENORIGIN_COOKIE 没有可用的 Cookie。')
         if args.check_only:
             print('今日签到：' + ('已签到' if homepage(session).signed else '未签到'), flush=True)
-            report(read_progress(session))
-            return
-        checkin(session)
+        else:
+            checkin(session)
         progress = read_progress(session)
         report(progress)
         if not all(row.complete for row in progress.values()):
-            run_browser_tasks(session, progress, preferred, args.wait_minutes)
-        final = read_progress(session)
-        signed = homepage(session).signed
-        report(final)
-        if not signed or not all(row.complete for row in final.values()):
-            raise ValueError('重新读取账户后，仍有任务、奖励或签到未完成。')
-        print('复核完成：签到、在线与阅读任务及其奖励均已达标。', flush=True)
+            print('在线和阅读为站点当前进度，请在站内完成剩余部分。', flush=True)
 
 
 if __name__ == '__main__':
