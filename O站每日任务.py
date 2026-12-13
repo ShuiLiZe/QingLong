@@ -25,6 +25,7 @@ UNITS = {'online': '分钟', 'read': '篇'}
 TASK_PAGES = (('/account?view=wallet', ('online', 'read')),)
 VOID_TAGS = set('area base br col embed hr img input link meta param source track wbr'.split())
 PAIR = re.compile(r'(\d+)\s*/\s*(\d+)')
+ONLINE_PAIR = re.compile(r'(\d+)(?:\s*分\s*\d+\s*秒)?\s*/\s*(\d+)')
 
 
 @dataclass(frozen=True)
@@ -147,11 +148,17 @@ def submit(session, page, action, **values):
 def checkin(session):
     page = homepage(session)
     if page.visit:
-        visit = submit(session, page, 'daily_visit')
-        daily = visit.get('daily')
-        if not isinstance(daily, dict) or str(daily.get('login_xp')) != '1':
-            raise ValueError('站点尚未确认每日访问积分。')
-        print('每日访问：1 / 1 分', flush=True)
+        visit = {}
+        try:
+            visit = submit(session, page, 'daily_visit')
+        except ValueError as exc:
+            print(f'每日访问未确认：{exc}', flush=True)
+        else:
+            daily = visit.get('daily')
+            if isinstance(daily, dict) and str(daily.get('login_xp')) == '1':
+                print('每日访问：1 / 1 分', flush=True)
+            else:
+                print('每日访问：站点尚未确认积分。', flush=True)
         page = homepage(session)
         if visit.get('checked') in (True, 1, '1') and not page.signed:
             raise ValueError('访问回执与首页签到状态不一致。')
@@ -170,7 +177,8 @@ def read_progress(session):
         page = read_page(session, path)
         for kind in kinds:
             record = page.tasks.get(kind, {})
-            counter = PAIR.search(record.get('counter', ''))
+            counter_pattern = ONLINE_PAIR if kind == 'online' else PAIR
+            counter = counter_pattern.search(record.get('counter', ''))
             earned = PAIR.search(record.get('earned', ''))
             if not counter or not earned:
                 raise ValueError('未能从账户页读取' + NAMES[kind] + '进度及奖励。')
