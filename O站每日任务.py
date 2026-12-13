@@ -102,12 +102,27 @@ class SitePage(HTMLParser):
                     break
 
 
+def check_access(response, stage):
+    status = response.status_code
+    if status == 403:
+        if response.headers.get('cf-mitigated', '').lower() == 'challenge':
+            reason = 'Cloudflare 返回了访问验证页。'
+        else:
+            reason = '站点拒绝了本次请求，具体原因待确认。'
+    elif status == 401:
+        reason = '站点要求身份验证，请核对 OPENORIGIN_COOKIE 的登录状态。'
+    elif response.is_redirect:
+        reason = '站点返回了重定向，请核对站点入口和登录状态。'
+    else:
+        response.raise_for_status()
+        return
+    raise ValueError(f'{stage} 返回 HTTP {status}。{reason}')
+
+
 def read_page(session, path):
     response = session.get(SITE + path, timeout=TIMEOUT, allow_redirects=False,
                            headers={'Cache-Control': 'no-cache'})
-    if response.is_redirect or response.status_code in (401, 403):
-        raise ValueError('站点要求重新登录或拒绝访问，请检查本站会话。')
-    response.raise_for_status()
+    check_access(response, f'读取页面 GET {path}')
     return SitePage(response.content.decode('utf-8', errors='replace'))
 
 
@@ -122,9 +137,7 @@ def submit(session, page, action, **values):
     fields = {'_csrf': page.csrf, 'action': action, **values}
     response = session.post(SITE + '/actions/community', files={k: (None, v) for k, v in fields.items()},
                             headers={'Origin': SITE, 'Referer': SITE + '/'}, timeout=TIMEOUT, allow_redirects=False)
-    if response.is_redirect:
-        raise ValueError('签到操作被重定向，请检查本站会话。')
-    response.raise_for_status()
+    check_access(response, f'POST /actions/community ({action})')
     result = response.json()
     if not isinstance(result, dict) or result.get('error') or result.get('ok') is False:
         raise ValueError('站点未确认操作：' + action)
@@ -210,9 +223,7 @@ def poll_state(session, csrf, stream, seq, topic, reset, read_reset):
                             headers={'Origin': SITE, 'Referer': SITE + '/',
                                      'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'},
                             timeout=TIMEOUT, allow_redirects=False)
-    if response.is_redirect or response.status_code in (401, 403):
-        raise ValueError('站点要求重新登录或拒绝访问，请检查本站会话。')
-    response.raise_for_status()
+    check_access(response, 'POST /actions/community (poll_state)')
     result = response.json()
     if not isinstance(result, dict) or result.get('error'):
         raise ValueError('站点未确认在线计时。')
