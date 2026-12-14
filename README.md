@@ -21,6 +21,7 @@
 - `QQ音乐签到.py` 每天 08:05 执行，读取 `QQMUSIC_CK` 或 `/ql/data/qqmusic/ck.txt`。用 `--check` 体检。凭证过期时用 `login` 子命令扫码（手机 QQ 确认，自动写回 ck，无需抓包）；Windows 设备工具使用 `device` 和 `device-daily` 子命令，分别支持 `--help`。
   乐迷模块 `fan_auto` 默认在 `fan_guard` 后运行。单独运行用 `python3 QQ音乐签到.py --only fan_auto`，追加 `--check --no-push` 可只查询。每个账号默认有 300 秒处理勋章，可通过 `QQMUSIC_FAN_BUDGET` 调整；设置 `QQMUSIC_MODULES=-fan_auto` 可关闭。
 - `O站每日任务.py` 每天 08:15 执行，读取 `OPENORIGIN_COOKIE`。用 `--check-only` 查看进度。
+- `Tekqart每日打卡.py` 每天 08:35 执行，读取 `TEKQART_COOKIE`。用 `--check` 查看状态。
 
 ## O站（OpenOrigin）每日任务
 
@@ -102,7 +103,7 @@ curl -s http://127.0.0.1:8191/            # {"status":"ok","message":"flaresolve
 ```
 
 同时把同一个值写进青龙环境变量 `OPENORIGIN_SOLVER_TOKEN`（脚本请求求解器时带 `X-Solver-Token` 头）。
-`fs_mini.py` 还做了：只允许 `openorigin.link` 主机（其余 host 返回 400）、单浏览器锁 + 120 秒挂死自动 `os._exit(2)` 由 systemd 拉起、`_url_ok` 校验 https。
+`fs_mini.py` 还做了：只允许白名单主机（默认 `openorigin.link`、`tekqart.com`，其余 host 返回 400）、单浏览器锁 + 120 秒挂死自动 `os._exit(2)` 由 systemd 拉起、`_url_ok` 校验 https。
 
 `BIND=192.168.32.1` 只绑到 Docker 网关，公网访问不到 8191。青龙在 Docker 里，访问宿主机用**容器网关 IP**（如 `http://192.168.32.1:8191`），写进环境变量 `OPENORIGIN_FLARESOLVERR`。8191 端口不要映射到公网。
 
@@ -114,3 +115,94 @@ curl -s http://127.0.0.1:8191/            # {"status":"ok","message":"flaresolve
 
 回归测试：`python test_openorigin.py`（业务逻辑），`python _it_cf.py`（验证→取通行证→重试→缓存复用，
 真实 curl_cffi 走 socket），`python _it_paste.py`（直接粘贴 cf_clearance）。
+
+## Tekqart（品技）每日打卡
+
+脚本 `Tekqart每日打卡.py`。站点 `https://www.tekqart.com`（Discuz 天天打卡插件），打卡页
+`https://www.tekqart.com/plugin.php?id=zqlj_sign`。站点在 Cloudflare 后面，处理方式和 O站相同：
+青龙容器里 `curl_cffi` 伪装 chrome131 直连签到页 HTTP 200、无 `cf-mitigated`；纯 `requests` 仍 403 challenge
+（2026-12-14 实测，旧结论「纯 HTTP 无解」已过期）。
+
+### 环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `TEKQART_COOKIE` | 必填，品技论坛登录 Cookie（含 auth、saltkey 等 Cookie，单行） |
+| `TEKQART_FLARESOLVERR` | 可选，命中管理型验证时用；填 `http://192.168.32.1:8191`（与 O站共用 fs_mini） |
+| `TEKQART_SOLVER_TOKEN` | 与 fs_mini 的 `SOLVER_TOKEN` 一致（同 `OPENORIGIN_SOLVER_TOKEN`） |
+| `TEKQART_IMPERSONATE` | curl_cffi 指纹，默认 `chrome131` |
+| `TEKQART_UA` | 覆盖 User-Agent；粘贴 `cf_clearance` 时必须与签发浏览器一致 |
+| `TEKQART_CACHE` | 通行证缓存，默认 `data/tekqart_cf.json` |
+| `TEKQART_FORCE_REQUESTS` | 设 `1` 强制用 requests（排障用） |
+
+### 常用命令
+
+```bash
+python3 Tekqart每日打卡.py --diagnose   # 端点 HTTP 状态 / cf-mitigated / cf-ray
+python3 Tekqart每日打卡.py --check       # 只读，不提交
+python3 Tekqart每日打卡.py --refresh-cf  # 通过 FlareSolverr 刷新 cf_clearance
+python3 Tekqart每日打卡.py               # 正常打卡
+```
+
+流程：读打卡页 → 已登录（存在 `action=logout` 链接）且只有一个账号按钮 → 「今日已打卡」直接返回；
+「点击打卡」提交该 `sign` 链接一次 → 重新读页确认变成「今日已打卡」；提交断线只回查一次，不重复提交。
+匿名页也有「点击打卡」，所以必须用「已登录 + 唯一账号按钮」双重判断。
+
+青龙部署：`/ql/data/scripts/Tekqart每日打卡.py`，cron id 45 `35 8 * * *`；环境变量
+`TEKQART_COOKIE`、`TEKQART_FLARESOLVERR`、`TEKQART_SOLVER_TOKEN` 已写入。`fs_mini.py` 的
+`ALLOWED_HOSTS` 默认已加入 `tekqart.com,www.tekqart.com`。回归测试：`python test_tekqart.py`。
+
+## QQ 音乐签到
+
+在青龙中使用单文件 `QQ音乐签到.py`。定时运行时只需要 Python、网络和有效的账号凭证。
+
+### 首次登录
+
+运行以下命令，用手机 QQ 扫码确认。脚本会输出二维码的保存位置，并保存登录凭证。
+
+```bash
+python3 QQ音乐签到.py login
+```
+
+也可以在青龙环境变量 `QQMUSIC_CK` 中填写 `uin#qm_keyst` 或 `备注#uin#qm_keyst`，多个账号用换行分隔。脚本在正常执行时尝试自动续期。登录失效后可重新扫码，或更新环境变量。
+
+### 定时任务
+
+```bash
+python3 QQ音乐签到.py
+```
+
+默认运行已启用的签到和领奖模块，包括金币中心每日任务及定时金币。单独运行金币领奖时，同时选中 `daily_task_claim` 和 `app_task_claim`，后者负责定时金币。日志列出已领、待做、可直接领取和需要进入活动页查看的项目。收听、广告及邀请等需在对应活动中满足条件，脚本按服务端返回的状态领取已达标奖励。
+
+### 乐迷勋章
+
+默认启用 `fan_guard`。脚本逐页读取账号的乐迷勋章，检查每日守护状态，提交后复查。未关注的歌手单独计数。只运行守护可用 `python3 QQ音乐签到.py --only fan_guard`。
+
+用下面的命令同时核对守护和各歌手任务列表。`fan_tasks` 汇总服务端状态，遇到可操作的任务会列出歌手、任务名和按钮。此模块按需开启，每枚勋章需要查询一次。
+
+```bash
+python3 QQ音乐签到.py --only fan_guard,fan_tasks --check --no-push
+```
+
+### 乐迷任务自动（纯 HTTP）
+
+`fan_auto` 在守护之后进一步自动完成乐迷勋章里**能用接口上报**的每日任务，无需打开 App：
+
+- 分享类（`share_song`/`share_medal`，按总次数补足）、页浏览类（`page_browsed` 等，带各自 `ExtInfoStr`）、日历提醒、AI 角色（`SelectAiRole`）、歌手点赞（`PraiseMedal`，账号级有点赞上限，触发后本次运行自动停止点赞）。
+- 完成后重查任务列表，只统计真正变成「已完成」的条数与获得的乐迷值。
+
+默认时间预算 300 秒（`QQMUSIC_FAN_BUDGET` 可改），超时自动收尾，其余勋章下次再跑。实测一轮可完成上百条任务、增加上千乐迷值。
+
+**需在 App 内完成、纯 HTTP 无法代做的**：看广告（`watch_ads_new`）、领勋章/开箱、听歌时长、购买/充值、小游戏、农场、AI 演唱等，脚本会在「其余需 App」中如实计数，不虚报。
+
+```bash
+python3 QQ音乐签到.py --only fan_guard,fan_auto
+```
+
+### 只读核对
+
+```bash
+python3 QQ音乐签到.py --only daily_task_claim,app_task_claim --check --no-push
+```
+
+`--check` 查询任务状态和可领项目，`--no-push` 只输出本地日志。

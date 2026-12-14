@@ -12,7 +12,7 @@ curl_cffi/requests，真实 chromium 直接放行）。
   PORT               监听端口（默认 8191）
   BIND               监听地址（默认 0.0.0.0；生产绑 192.168.32.1）
   SETTLE_MS          表单提交后等待页面稳定的毫秒（默认 1200）
-  ALLOWED_HOSTS      允许的 URL 主机（逗号分隔，默认 openorigin.link,www.openorigin.link）
+  ALLOWED_HOSTS      允许的 URL 主机（逗号分隔，默认 openorigin.link,www.openorigin.link,tekqart.com,www.tekqart.com）
   SOLVER_TOKEN       非空时要求请求头 X-Solver-Token 相同
   MAX_HANDLE         单次 solve 最长持锁秒数，超时 os._exit 让 systemd 重启（默认 120）
 """
@@ -62,7 +62,7 @@ _LOCK = threading.Lock()
 _DRIVER = None
 _BUSY_AT = 0.0
 ALLOWED_HOSTS = [h.strip().lower() for h in
-                 os.getenv("ALLOWED_HOSTS", "openorigin.link,www.openorigin.link").split(",") if h.strip()]
+                 os.getenv("ALLOWED_HOSTS", "openorigin.link,www.openorigin.link,tekqart.com,www.tekqart.com").split(",") if h.strip()]
 SOLVER_TOKEN = os.getenv("SOLVER_TOKEN", "")
 MAX_HANDLE = float(os.getenv("MAX_HANDLE", "120"))
 

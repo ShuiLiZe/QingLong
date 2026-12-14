@@ -1,0 +1,463 @@
+# -*- coding: utf-8 -*-
+"""
+new Env('Tekqart每日打卡');
+cron: 35 8 * * *
+青龙环境变量 TEKQART_COOKIE 填品技论坛登录 Cookie（含 auth、saltkey 等 Cookie）。
+站点在 Cloudflare 后面：默认用 curl_cffi 伪装 Chrome 指纹，命中管理型验证时用 FlareSolverr
+（同一出口 IP）取 cf_clearance 并缓存到 data/tekqart_cf.json。
+
+  python3 Tekqart每日打卡.py            # 正常打卡
+  python3 Tekqart每日打卡.py --check     # 只读，不提交
+  python3 Tekqart每日打卡.py --diagnose  # 打印各端点 HTTP 状态 / cf-mitigated / cf-ray
+  python3 Tekqart每日打卡.py --refresh-cf  # 通过 FlareSolverr 刷新 cf_clearance 写缓存
+"""
+import argparse
+import datetime
+import json
+import os
+import sys
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+import requests
+
+SITE = 'https://www.tekqart.com'
+HOME = SITE + '/'
+PAGE = HOME + 'plugin.php?id=zqlj_sign'
+TIMEOUT = (8, 20)
+HOST = 'www.tekqart.com'
+
+# 默认伪装指纹；curl_cffi 版本不同支持集略有差异，构造失败会自动降级。
+IMPERSONATE_DEFAULT = os.getenv('TEKQART_IMPERSONATE') or 'chrome131'
+IMPERSONATE_FALLBACKS = ('chrome131', 'chrome124', 'chrome120', None)
+DEFAULT_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+CHALLENGE_MARKERS = ('just a moment', 'challenge-platform', 'cf_chl_opt', 'cf_chl_')
+
+
+# --------------------------------------------------------------------------- #
+# 传输层：curl_cffi 优先，requests 兜底
+# --------------------------------------------------------------------------- #
+def _curl_cffi():
+    if os.getenv('TEKQART_FORCE_REQUESTS'):
+        return None
+    try:
+        from curl_cffi import requests as cffi  # type: ignore
+        return cffi
+    except Exception:
+        return None
+
+
+def _impersonation_candidates(preferred):
+    seen = []
+    for cand in (preferred, *IMPERSONATE_FALLBACKS):
+        if cand not in seen:
+            seen.append(cand)
+    return seen
+
+
+def make_session(impersonate=None):
+    """构造底层会话。curl_cffi 可用则伪装浏览器指纹，否则退回 requests。"""
+    preferred = impersonate or IMPERSONATE_DEFAULT
+    cffi = _curl_cffi()
+    if cffi is not None:
+        for cand in _impersonation_candidates(preferred):
+            try:
+                session = cffi.Session(impersonate=cand) if cand else cffi.Session()
+                try:
+                    session.tekqart_impersonate = cand or 'default'
+                    session.tekqart_transport = 'curl_cffi'
+                except Exception:
+                    pass
+                return session
+            except Exception:
+                continue
+    session = requests.Session()
+    session.headers['User-Agent'] = DEFAULT_UA
+    session.tekqart_transport = 'requests'
+    return session
+
+
+def transport_name():
+    return 'curl_cffi' if _curl_cffi() is not None else 'requests'
+
+
+def _set_cookie(session, name, value, domain=None, path='/'):
+    domain = domain or HOST
+    secure = SITE.startswith('https://')
+    try:
+        session.cookies.set(name, value, domain=domain, path=path, secure=secure)
+    except TypeError:
+        try:
+            session.cookies.set(name, value, domain=domain, path=path)
+        except TypeError:
+            session.cookies.set(name, value)
+
+
+def parse_cookie(raw):
+    pairs = []
+    for part in filter(None, map(str.strip, raw.split(';'))):
+        name, sep, value = part.partition('=')
+        if not sep or not name:
+            raise ValueError('TEKQART_COOKIE 格式错误。')
+        pairs.append((name.strip(), value))
+    if not pairs:
+        raise ValueError('TEKQART_COOKIE 没有可用的 Cookie。')
+    return pairs
+
+
+def apply_cookies(session, pairs):
+    for name, value in pairs:
+        _set_cookie(session, name, value)
+
+
+# --------------------------------------------------------------------------- #
+# Cloudflare 通行证：缓存 + FlareSolverr
+# --------------------------------------------------------------------------- #
+def flaresolverr_url():
+    return os.getenv('TEKQART_FLARESOLVERR', '').strip().rstrip('/')
+
+
+def solver_headers():
+    token = os.getenv('TEKQART_SOLVER_TOKEN', '').strip()
+    return {'X-Solver-Token': token} if token else {}
+
+
+def cache_file():
+    override = os.getenv('TEKQART_CACHE', '').strip()
+    if override:
+        return override
+    base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, 'data', 'tekqart_cf.json')
+
+
+def load_cache():
+    try:
+        with open(cache_file(), encoding='utf-8') as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_cache(data):
+    path = cache_file()
+    try:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, ensure_ascii=False)
+        os.chmod(path, 0o600)
+    except Exception as exc:
+        print('写入 CF 缓存失败：' + str(exc), flush=True)
+
+
+def _pick_clearance(solution):
+    for cookie in solution.get('cookies') or []:
+        if cookie.get('name') == 'cf_clearance':
+            return cookie.get('value', '')
+    return ''
+
+
+def _apply_solution(session, solution):
+    """只采纳 Cloudflare 的通行证 Cookie；论坛的 XnMp_* Cookie 是另一套登录态，不覆盖。"""
+    for cookie in solution.get('cookies') or []:
+        name = cookie.get('name')
+        if not name or name.startswith('XnMp_2132_'):
+            continue
+        _set_cookie(session, name, cookie.get('value', ''),
+                    domain=cookie.get('domain') or HOST,
+                    path=cookie.get('path') or '/')
+    ua = solution.get('user_agent')
+    if ua:
+        try:
+            session.headers['User-Agent'] = ua
+        except Exception:
+            pass
+
+
+def solve_via_flaresolverr(target):
+    base = flaresolverr_url()
+    if not base:
+        raise ValueError('未配置 TEKQART_FLARESOLVERR，无法自动获取 cf_clearance。')
+    payload = {'cmd': 'request.get', 'url': target, 'maxTimeout': 120000}
+    response = requests.post(base + '/v1', json=payload, timeout=150, headers=solver_headers())
+    response.raise_for_status()
+    data = response.json()
+    if data.get('status') != 'ok':
+        raise ValueError('FlareSolverr 返回：' + str(data.get('message') or data.get('status')))
+    solution = data.get('solution') or {}
+    return {
+        'cookies': solution.get('cookies') or [],
+        'user_agent': solution.get('userAgent'),
+        'saved_at': datetime.datetime.now().isoformat(timespec='seconds'),
+    }
+
+
+def _try_recover(session, target, exc):
+    """请求遇到 Cloudflare 验证时尝试用 FlareSolverr 换一张通行证并重试。"""
+    if not flaresolverr_url():
+        return False
+    try:
+        solution = solve_via_flaresolverr(target)
+        _apply_solution(session, solution)
+        cache = load_cache() or {}
+        cache.update({
+            'cf_clearance': _pick_clearance(solution),
+            'user_agent': solution.get('user_agent'),
+            'saved_at': solution.get('saved_at'),
+        })
+        save_cache(cache)
+        print('命中 Cloudflare 验证，已用 FlareSolverr 取得通行证，重试本次请求。', flush=True)
+        return True
+    except Exception as exc2:
+        print('FlareSolverr 处理失败：' + str(exc2), flush=True)
+        return False
+
+
+def build_session(impersonate=None):
+    """建立会话并注入缓存的 cf_clearance / UA。"""
+    session = make_session(impersonate)
+    cached = load_cache()
+    if cached:
+        clearance = cached.get('cf_clearance')
+        if clearance:
+            _set_cookie(session, 'cf_clearance', clearance)
+        ua = cached.get('user_agent')
+        if ua:
+            try:
+                session.headers['User-Agent'] = ua
+            except Exception:
+                pass
+    ua_env = os.getenv('TEKQART_UA', '').strip()
+    if ua_env:
+        try:
+            session.headers['User-Agent'] = ua_env
+        except Exception:
+            pass
+    return session
+
+
+# --------------------------------------------------------------------------- #
+# 页面解析与请求
+# --------------------------------------------------------------------------- #
+def onsite(url):
+    p = urlsplit(url)
+    return (p.scheme == 'https' and p.hostname in (HOST, 'tekqart.com') and
+            p.port in (None, 443) and p.username is None and p.password is None)
+
+
+class SignPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.logged = False
+        self.actions = []
+        self.href = None
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'a':
+            self.href = urljoin(PAGE, dict(attrs).get('href') or '')
+            self.text = []
+
+    def handle_data(self, data):
+        if self.href:
+            self.text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag != 'a' or not self.href:
+            return
+        href, self.href = self.href, None
+        if not onsite(href):
+            return
+        p = urlsplit(href)
+        query = parse_qs(p.query)
+        if p.path == '/member.php' and query.get('action') == ['logout']:
+            self.logged = True
+        if p.path == '/plugin.php' and query.get('id') == ['zqlj_sign'] and query.get('sign'):
+            self.actions.append((''.join(self.text).strip(), href))
+
+
+class AccessChallenge(ValueError):
+    pass
+
+
+class CloudflareChallenge(AccessChallenge):
+    def __init__(self, stage, status, ray=''):
+        self.stage = stage
+        self.status = status
+        self.ray = ray
+        extra = f'（cf-ray: {ray}）' if ray else ''
+        if flaresolverr_url():
+            hint = ' 已尝试自动处理；若反复出现请确认 FlareSolverr 与脚本同出口 IP。'
+        else:
+            hint = (' 需配置 TEKQART_FLARESOLVERR，或在浏览器中取得 cf_clearance 后'
+                    '连同 TEKQART_UA 一起填入 TEKQART_COOKIE。')
+        super().__init__(f'{stage} 返回 HTTP {status}。Cloudflare 返回了访问验证页{extra}。{hint}')
+
+
+def _header(response, name):
+    try:
+        for key, value in response.headers.items():
+            if key.lower() == name:
+                return value
+    except Exception:
+        pass
+    return response.headers.get(name, '') if hasattr(response, 'headers') else ''
+
+
+def check_access(response, stage):
+    status = response.status_code
+    mitigated = str(_header(response, 'cf-mitigated')).lower() == 'challenge'
+    interstitial = False
+    if not mitigated and status in (403, 503):
+        try:
+            body = response.content.decode('utf-8', 'replace').lower()
+        except Exception:
+            body = ''
+        interstitial = any(marker in body for marker in CHALLENGE_MARKERS)
+    if mitigated or interstitial:
+        raise CloudflareChallenge(stage, status, _header(response, 'cf-ray'))
+    if status == 403:
+        reason = '站点拒绝了本次请求，具体原因待确认。'
+    elif status == 401:
+        reason = '站点要求身份验证，请核对 TEKQART_COOKIE 的登录状态。'
+    elif 300 <= status < 400 or getattr(response, 'is_redirect', False):
+        reason = '站点返回了重定向，请核对站点入口和登录状态。'
+    else:
+        response.raise_for_status()
+        return
+    raise ValueError(f'{stage} 返回 HTTP {status}。{reason}')
+
+
+def _call(session, url, stage, recover=True, **kwargs):
+    payload = {'timeout': TIMEOUT, 'allow_redirects': False,
+               'headers': {'Cache-Control': 'no-cache', 'Referer': PAGE}}
+    payload.update(kwargs)
+    response = session.get(url, **payload)
+    try:
+        check_access(response, stage)
+    except CloudflareChallenge as exc:
+        if recover and _try_recover(session, url, exc):
+            response = session.get(url, **payload)
+            check_access(response, stage)
+        else:
+            raise
+    return response
+
+
+def account_button(session):
+    page = SignPage()
+    page.feed(_call(session, PAGE, '读取打卡页 GET /plugin.php?id=zqlj_sign').content.decode('utf-8', 'replace'))
+    if not page.logged:
+        raise RuntimeError('无法确认账号登录，请检查论坛 Cookie。')
+    if len(page.actions) != 1:
+        raise RuntimeError('没有识别到唯一的账号打卡按钮。')
+    return page.actions[0]
+
+
+def run(check_only):
+    cookie = os.getenv('TEKQART_COOKIE', '').strip()
+    if not cookie or '\r' in cookie or '\n' in cookie:
+        raise RuntimeError('请在青龙环境变量 TEKQART_COOKIE 中填写单行论坛 Cookie。')
+    pairs = parse_cookie(cookie)
+    session = build_session()
+    apply_cookies(session, pairs)
+
+    label, action = account_button(session)
+    if label == '今日已打卡':
+        return label
+    if label != '点击打卡':
+        raise RuntimeError('账号按钮状态未知。')
+    if not onsite(action):
+        raise RuntimeError('打卡链接不在站点域名内。')
+    if check_only:
+        return '账号已登录，今日待打卡。'
+    challenge = None
+    try:
+        # 打卡是带 sign 的一次性 GET：不经过 Cloudflare 恢复重试，避免重放成功请求。
+        _call(session, action, '提交打卡 GET ' + action, recover=False)
+    except CloudflareChallenge as exc:
+        challenge = exc
+    except (OSError, requests.RequestException):
+        print('提交连接中断，将只读回查账号状态。', file=sys.stderr)
+    try:
+        confirmed = account_button(session)[0] == '今日已打卡'
+    except (RuntimeError, OSError, requests.RequestException) as exc:
+        raise RuntimeError(f'提交结果待确认，回查失败：{exc}') from None
+    if confirmed:
+        return '打卡成功，账号按钮已显示“今日已打卡”。'
+    if challenge is not None:
+        raise challenge
+    raise RuntimeError('已提交一次，网站未确认今日打卡。')
+
+
+# --------------------------------------------------------------------------- #
+# 诊断
+# --------------------------------------------------------------------------- #
+def diagnose():
+    session = build_session()
+    impersonate = getattr(session, 'tekqart_impersonate', '?')
+    print(f'传输层：{transport_name()}；指纹：{impersonate}', flush=True)
+    cached = load_cache()
+    if cached and cached.get('cf_clearance'):
+        print(f"CF 通行证缓存：有（保存于 {cached.get('saved_at', '?')}，UA={cached.get('user_agent', '?')}）", flush=True)
+    else:
+        print('CF 通行证缓存：无', flush=True)
+    print('FlareSolverr：' + (flaresolverr_url() or '未配置'), flush=True)
+    for path in ('/', '/plugin.php?id=zqlj_sign', '/member.php?mod=logging&action=login'):
+        try:
+            response = session.get(SITE + path, timeout=TIMEOUT, allow_redirects=False,
+                                   headers={'Cache-Control': 'no-cache'})
+            print(f"{path:38} HTTP {response.status_code}  "
+                  f"cf-mitigated={_header(response, 'cf-mitigated') or '-'}  "
+                  f"cf-ray={_header(response, 'cf-ray') or '-'}", flush=True)
+        except Exception as exc:
+            print(f'{path:38} 错误 {type(exc).__name__}: {exc}', flush=True)
+    close = getattr(session, 'close', None)
+    if close:
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def refresh_clearance():
+    print('正在通过 FlareSolverr 解 Cloudflare 验证…', flush=True)
+    solution = solve_via_flaresolverr(PAGE)
+    if not _pick_clearance(solution):
+        raise ValueError('FlareSolverr 未返回 cf_clearance；该站点可能无需通行证，或该端点未被拦截。')
+    save_cache({
+        'cf_clearance': _pick_clearance(solution),
+        'user_agent': solution.get('user_agent'),
+        'saved_at': solution.get('saved_at'),
+    })
+    print('已刷新 cf_clearance 并写入缓存：' + cache_file(), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Tekqart 每日打卡')
+    parser.add_argument('--check', action='store_true', help='只读，不提交')
+    parser.add_argument('--diagnose', action='store_true', help='打印各端点 HTTP 状态与 Cloudflare 头，定位卡点')
+    parser.add_argument('--refresh-cf', action='store_true', help='通过 FlareSolverr 刷新 cf_clearance 并写入缓存')
+    args = parser.parse_args()
+    if args.diagnose:
+        diagnose()
+        return 0
+    if args.refresh_cf:
+        refresh_clearance()
+        return 0
+    try:
+        print(run(args.check), flush=True)
+    except AccessChallenge as exc:
+        print('Cloudflare 验证未通过：' + str(exc), flush=True)
+        return 1
+    except (RuntimeError, ValueError) as exc:
+        print('运行失败：' + str(exc), flush=True)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
