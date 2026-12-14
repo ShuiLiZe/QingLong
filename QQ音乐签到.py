@@ -77,8 +77,9 @@ SENSITIVE_RE = re.compile(r"Q_H_L_[A-Za-z0-9_\-=+/]{6,}")
 UIN_RE = re.compile(r"\buin=o?(\d{5,12})")
 NICK_RE = re.compile(r"[\x00-\x1f]")
 
-# 模块开关：默认全开，coin_lottery_draw 消耗金币所以默认关
+# 模块开关：额外时段任务和消耗金币的抽奖按需开启
 DEFAULT_MODULES = {
+    "fan_album": False,          # 显式开启后，每次最多收藏一张任务专辑
     "fan_tasks": False,          # 按需查询所有歌手的任务进度
     "fan_guard": True,           # 已拥有的乐迷勋章每日守护
     "fan_auto": True,            # 乐迷免费任务自动上报（分享/浏览/日历/点赞/AI角色）
@@ -92,9 +93,11 @@ DEFAULT_MODULES = {
     "coin_sign": True,           # 金币中心签到 + 领当日签到奖励
     "coin_lottery_sign": True,   # 金币抽奖活动签到（附属签到）
     "daily_task_claim": True,    # 领取「已完成」的每日任务奖励
+    "meal_checkin": False,       # 吃饭打卡，建议单独按饭点调度
+    "sleep_checkin": False,      # 睡觉打卡，建议单独按睡觉和起床时间调度
     "coin_lottery_draw": False,  # 金币抽奖（消耗金币，默认关，需显式开启）
     "app_task_claim": True,      # App 金币中心/活动中心全部「可领」任务
-    "app_task_report": False,    # App 行为类任务（服务端 100018 拒绝，需真机计数）
+    "app_task_report": False,    # App 行为类任务：App 通道模拟收藏/关注（默认关）
     "app_ad_task": False,        # App 看视频类任务（需真机广告计时，同上）
 }
 
@@ -102,6 +105,7 @@ MODULE_LABELS = {
     "fan_guard": "乐迷每日守护",
     "fan_auto": "乐迷任务自动",
     "fan_tasks": "乐迷任务进度",
+    "fan_album": "乐迷专辑收藏",
     "task_center_sign": "任务中心签到",
     "vip_sign": "福利站签到",
     "coupon": "星愿礼券",
@@ -112,6 +116,8 @@ MODULE_LABELS = {
     "coin_sign": "金币中心签到",
     "coin_lottery_sign": "金币抽奖签到",
     "daily_task_claim": "每日任务领奖",
+    "meal_checkin": "吃饭领金币",
+    "sleep_checkin": "睡觉领金币",
     "coin_lottery_draw": "金币抽奖",
     "app_task_claim": "App任务领奖",
     "app_task_report": "App行为任务",
@@ -122,6 +128,7 @@ MODULE_LABELS = {
 # 这些是额外福利（礼券/好礼/抽奖/里程碑/旅程），有就领、没有或需资格就跳过。
 OPTIONAL_MODULES = {
     "coupon", "incentives", "month_milestone", "monthly_gift", "vip_lottery", "fan_auto",
+    "meal_checkin", "sleep_checkin",
 }
 
 
@@ -1167,6 +1174,7 @@ class Tasks:
         header = _data(self.c.signed(service, "GetHomepageHeader", {
             "EncUin": "", "IsQueryTabDetail": True, "TabID": 2, "SupportCardStyle": True,
         }))
+        self._fan_owner = header.get("EncUin")
         modules = (header.get("TabInfo") or {}).get("ModuleList")
         if not isinstance(modules, list):
             raise QMError("勋章首页缺少乐迷列表")
@@ -1195,6 +1203,116 @@ class Tasks:
                 cursor_info = page
         return medals
 
+    @staticmethod
+    def _fan_album_id(task):
+        link = str(task.get("BtnJumpURL") or "")
+        if not link.startswith("qqmusic://qq.com/ui/album?"):
+            return None
+        query = urllib.parse.parse_qs(link.partition("?")[2])
+        try:
+            target = json.loads(query.get("p", [""])[0])
+        except ValueError:
+            return None
+        album = str(target.get("id")) if isinstance(target, dict) else ""
+        return album if re.fullmatch(r"[1-9][0-9]{0,17}", album) else None
+
+    def _fan_album_saved(self, album):
+        if not self._fan_owner:
+            raise QMError("勋章主页缺少账号标识，无法核验收藏")
+        offset = 0
+        for _ in range(100):
+            page = _data(self.c.signed("music.musicasset.AlbumFavRead", "CgiGetAlbumFavInfo", {
+                "euin": self._fan_owner, "offset": offset, "size": 30,
+            }))
+            rows = page.get("v_list")
+            if not isinstance(rows, list) or page.get("hide") not in (False, 0):
+                raise QMError("专辑收藏列表不可读")
+            if any(isinstance(row, dict) and str(row.get("id")) == album for row in rows):
+                return True
+            if str(page.get("hasmore")) == "0":
+                return False
+            if str(page.get("hasmore")) != "1" or not rows:
+                raise QMError("专辑收藏分页状态异常")
+            offset += len(rows)
+        raise QMError("超过收藏查询页数上限，未能核实专辑")
+
+    def _fan_personal_value(self, mid):
+        try:
+            page = _data(self.c.signed(MOD_FAN_RANK, "GetRankTabDetail", {
+                "MedalID": mid, "TabID": 1, "FirstPageSize": 1, "From": 1, "Target": "",
+            }))
+        except LoginExpired:
+            raise
+        except QMError:
+            return None
+        card = (page.get("Detail") or {}).get("FixedInfo") or {}
+        if not self._fan_owner or card.get("ItemID") != self._fan_owner:
+            return None
+        for item in card.get("DescList") or []:
+            match = re.fullmatch(r"乐迷值\s*([0-9]+)", str(item.get("Desc"))) if isinstance(item, dict) else None
+            if match:
+                return int(match.group(1))
+        return None
+
+    def fan_album(self, check_only: bool = False) -> Result:
+        key = "fan_album"
+        name = MODULE_LABELS[key]
+        album = os.environ.get("QQMUSIC_FAN_ALBUM_ID", "").strip()
+        automatic = album == "auto"
+        if not automatic and not re.fullmatch(r"[1-9][0-9]{0,17}", album):
+            return Result(key, name, False, "QQMUSIC_FAN_ALBUM_ID 需填写专辑编号，或填 auto 每次选一张")
+        medals = self._fan_medals()
+        if not automatic and self._fan_album_saved(album):
+            return Result(key, name, True, "专辑 {} 已在本人收藏列表，本次未重复收藏".format(album), skipped=True)
+        for mid, singer in medals.items():
+            def match(rows):
+                return next((t for t in rows if t.get("TaskType") == "fav_new_album"
+                             and self._fan_album_id(t) == album), None)
+
+            rows = self._fan_task_list(mid)
+            if automatic:
+                task = None
+                for candidate in rows:
+                    if (candidate.get("TaskType") != "fav_new_album" or str(candidate.get("Status")) not in ("0", "1")
+                            or str(candidate.get("AchievedTimes")) != "0"):
+                        continue
+                    candidate_id = self._fan_album_id(candidate)
+                    if candidate_id and not self._fan_album_saved(candidate_id):
+                        task, album = candidate, candidate_id
+                        break
+            else:
+                task = match(rows)
+            if not task:
+                continue
+            if str(task.get("Status")) not in ("0", "1") or str(task.get("AchievedTimes")) != "0":
+                return Result(key, name, True, "该专辑无待完成收藏任务", skipped=True)
+            label = "{} · 专辑 {}".format(singer, album)
+            if check_only:
+                return Result(key, name, True, label + " · 有收藏任务", skipped=True)
+            before_value = self._fan_personal_value(mid)
+            node = self.c.signed("music.musicasset.AlbumFavWrite", "FavAlbum", {"v_albumId": [int(album)]})
+            reply = _data(node)
+            if str(reply.get("result")) != "0" or reply.get("v_failedAlbumId") or reply.get("v_failedAlbumMid"):
+                raise QMError(label + " · 收藏接口未确认成功")
+            rows = self._fan_task_list(mid)
+            task_id = task.get("TaskID")
+            # 完成后的按钮可能没有专辑链接，用同一勋章的任务编号复查。
+            if task_id:
+                after = next((t for t in rows if t.get("TaskType") == "fav_new_album"
+                              and str(t.get("TaskID")) == str(task_id)
+                              and self._fan_album_id(t) in (None, album)), None)
+            else:
+                after = match(rows)
+            saved = self._fan_album_saved(album)
+            receipt = "已在本人收藏列表" if saved else "收藏请求已提交，列表暂未查到"
+            counted = after and (str(after.get("Status")) == "2" or str(after.get("AchievedTimes")) == "1")
+            progress = "勋章任务已计数" if counted else "勋章任务计数待确认"
+            after_value = self._fan_personal_value(mid)
+            if before_value is not None and after_value is not None:
+                progress += "；本人乐迷值 {} → {}（{:+d}）".format(before_value, after_value, after_value - before_value)
+            return Result(key, name, saved, "{} · {} · {}".format(label, receipt, progress))
+        return Result(key, name, True, "当前勋章列表没有这张专辑的收藏任务", skipped=True)
+
     def fan_tasks(self, check_only: bool = False) -> Result:
         key = "fan_tasks"
         medals = self._fan_medals()
@@ -1214,9 +1332,21 @@ class Tasks:
                         state = str(task.get("Status"))
                         label = labels.get(state, "未知状态 " + state)
                         counts[label] = counts.get(label, 0) + 1
-                        if state == "1":
-                            self.log("乐迷任务", "{} · {} · {}".format(
-                                singer, task.get("Title"), task.get("BtnName") or label))
+                        if state == "1" or (state == "0" and task.get("TaskType") in (
+                            "follow_singer", "fav_new_album", "play_guess", "listen_song",
+                            "farm_game_plant_fan_flower", "mini_game_singer", "ai_sing_singer",
+                            "ai_write_song_singer", "song_reward",
+                        )):
+                            done, total = task.get("AchievedTimes"), task.get("TotalTimes")
+                            progress = ""
+                            if done is not None and total is not None:
+                                progress = " · 进度 {}/{}".format(done, total)
+                            if task.get("TaskType") == "fav_new_album":
+                                album = self._fan_album_id(task)
+                                if album:
+                                    progress += " · 专辑 {} · {}".format(album, task["BtnJumpURL"])
+                            self.log("乐迷任务", "{} · {} · {}{}".format(
+                                singer, task.get("Title"), task.get("BtnName") or label, progress))
             except LoginExpired:
                 raise
             except QMError as exc:
@@ -2044,9 +2174,24 @@ TIMER_MODULE_ID = "ZGp4ja"
 APP_COIN_SIGN_ACT_ID = "Z25hHGi"
 COIN_SIGN_SCENE = "2"
 
-# 行为类任务（需要「做过动作」才 State=2）：听歌时长 / 分享 / 收藏
-BEHAVIOR_TYPES = {1: "听歌", 7: "分享", 8: "收藏歌曲", 36: "收藏有声书"}
+# 行为类任务（需要「做过动作」才 State=2）：听歌时长 / 分享 / 收藏 / 关注
+BEHAVIOR_TYPES = {1: "听歌", 7: "分享", 8: "收藏歌曲", 9: "收藏歌单", 13: "关注歌手", 36: "收藏有声书"}
 AD_TYPES = {1003, 8000}
+
+# App 行为任务（App 通道模拟客户端动作可推进 State 1→2）——取自 qqmusic.js 的每日任务链路。
+APP_BEHAVIOR_TASK_IDS = {
+    "favorite_song": "Z1mKlEI",
+    "favorite_playlist": "ZBiJs9",
+    "favorite_audiobook": "Z5bnvq",
+    "follow_singer": "2wgcMV",
+}
+APP_BEHAVIOR_TYPES = {"favorite_song": 8, "favorite_playlist": 9, "favorite_audiobook": 36, "follow_singer": 13}
+APP_BEHAVIOR_TYP_IDS = {"2tuNRp": "favorite_song", "CeYSX": "favorite_audiobook"}
+APP_BEHAVIOR_CANDIDATES = {
+    "favorite_playlist": ["9611383852"],
+    "favorite_audiobook": ["93654004"],
+    "follow_singer": ["0039zms40xSD5K"],
+}
 
 
 def _app_data(node):
@@ -2322,6 +2467,150 @@ class AppTasks(object):
         result = self._claim_ready(tasks, name, check_only)
         return self._with_query_status(result, failures, len(FLOOR_PAGES) + 2)
 
+    def _checkin_data(self, method, param=None, module="music.actCenter.CoinsActiveSvr"):
+        channel = {"ct": 1, "cv": 200605} if module != MOD_ACT_TASK else {}
+        node = self.c.app(module, method, param or {}, **channel)
+        data = _app_data(node)
+        code = data.get("RetCode", _app_ret(node))
+        if code not in (0, "0"):
+            raise QMError("{} 返回业务码 {}".format(method, code), code)
+        return data
+
+    @staticmethod
+    def _checkin_failure(key, exc):
+        code = str(getattr(exc, "code", ""))
+        if code == "109999":
+            return Result(key, MODULE_LABELS[key], True, "需在 App 内验证或领取", skipped=True)
+        if code in (str(CODE_COIN_TASK_CLAIMED), "14816772"):
+            return Result(key, MODULE_LABELS[key], True, "该奖励已领取", skipped=True)
+        return Result(key, MODULE_LABELS[key], False, redact(str(exc))[:120])
+
+    @staticmethod
+    def _meal_window(task):
+        extra = task.get("Ext")
+        config = extra.get("ActExt") if isinstance(extra, dict) else None
+        if isinstance(config, str):
+            try:
+                config = json.loads(config)
+            except ValueError:
+                return None
+        hours = config.get("timeRange") if isinstance(config, dict) else None
+        if (isinstance(hours, list) and len(hours) == 2 and all(
+            isinstance(clock, str) and re.fullmatch(
+                r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]|24:00:00", clock
+            ) for clock in hours
+        ) and hours[0] < hours[1]):
+            return hours
+        return None
+
+    def meal_checkin(self, check_only: bool = False) -> Result:
+        key = "meal_checkin"
+        name = MODULE_LABELS[key]
+        try:
+            data = self._checkin_data("EatMainPage")
+            tasks = data.get("Tasks")
+            if not isinstance(tasks, list):
+                raise QMError("吃饭活动未返回饭点列表")
+            windows = [(task, self._meal_window(task)) for task in tasks if isinstance(task, dict)]
+            if tasks and not any(window for _, window in windows):
+                raise QMError("吃饭活动未返回有效的饭点时间")
+            clock = now_cn().strftime("%H:%M:%S")
+            current = [(task, window) for task, window in windows
+                       if window and window[0] <= clock <= window[1]]
+            if not current:
+                return Result(key, name, True, "当前不在饭点，或今日无饭点活动", skipped=True)
+            if len(current) != 1:
+                raise QMError("吃饭活动返回多个重叠饭点")
+            task, window = current[0]
+            title = clean_nick(re.sub(r"<[^>]*>", "", str(task.get("Detail") or "")))
+            label = "{}（{}–{}）".format(title or "当前饭点", window[0][:5], window[1][:5])
+            state = str(task.get("State"))
+            if state in ("0", "3"):
+                detail = "该档暂未开放" if state == "0" else "该档已领取"
+                return Result(key, name, True, "{} {}".format(label, detail), skipped=True)
+            act_id, task_id = data.get("ActID"), task.get("ID")
+            if state not in ("1", "2") or not act_id or not task_id:
+                raise QMError("吃饭活动返回未知饭点状态或缺少活动编号")
+            if check_only:
+                detail = "可打卡" if state == "1" else "可领补贴"
+                return Result(key, name, True, "{} {}".format(label, detail), skipped=True)
+            if state == "1":
+                # 页面上的「领取补贴」按钮先登记该档，再调用领奖接口。
+                self._checkin_data("TaskActDataReport", {
+                    "actID": act_id, "taskID": task_id, "actData": 1,
+                }, MOD_ACT_TASK)
+            reward = self._checkin_data("AwardTaskPrize", {
+                "actID": act_id, "TaskID": task_id,
+            }, MOD_ACT_TASK)
+            coins = max(0, _dig_int(reward, ("awardValue", "RewardGold", "coinNum", "coin")))
+            after = self._checkin_data("EatMainPage")
+            updated = next((item for item in (after.get("Tasks") or [])
+                            if isinstance(item, dict) and item.get("ID") == task_id), {})
+            if after.get("ActID") != act_id or str(updated.get("State")) != "3":
+                raise QMError("{} 领奖提交成功，尚未查到已领状态".format(label))
+            suffix = " +{} 金币".format(coins) if coins else "（接口未返回实际金额）"
+            return Result(key, name, True, "{} 已领{}".format(label, suffix), coins=coins)
+        except LoginExpired:
+            raise
+        except QMError as exc:
+            return self._checkin_failure(key, exc)
+
+    def sleep_checkin(self, check_only: bool = False) -> Result:
+        key = "sleep_checkin"
+        name = MODULE_LABELS[key]
+        try:
+            data = self._checkin_data("SleepMainPage")
+            status = str(data.get("sStatus"))
+            if status in ("2", "6", "9", "10"):
+                label = "已有睡觉打卡，等待起床时段" if status in ("2", "6") else "等待睡觉时段"
+                return Result(key, name, True, label, skipped=True)
+            if status not in ("1", "3", "4", "5", "7", "8") or not data.get("ActID"):
+                raise QMError("睡觉活动返回未知状态或缺少活动编号")
+            noon = status in ("1", "3", "4")
+            label = "午觉" if noon else "晚觉"
+            param = {"type": 1 if noon else 2}
+            in_progress, wake_done = ("2", "4") if noon else ("6", "8")
+            task = data.get("sleepTask")
+            pending_prize = isinstance(task, dict) and bool(task.get("ID")) and str(task.get("State")) == "2"
+            if status == wake_done and not pending_prize:
+                return Result(key, name, True, "{}已完成起床打卡，暂无待领奖励".format(label), skipped=True)
+            start = status in ("1", "5")
+            if check_only:
+                action = "可打卡" if start else "可领奖" if status == wake_done else "可起床打卡"
+                return Result(key, name, True, "{}{}".format(label, action), skipped=True)
+            if start:
+                self._checkin_data("DoSleep", param)
+                after = self._checkin_data("SleepMainPage")
+                if after.get("ActID") != data["ActID"] or str(after.get("sStatus")) != in_progress:
+                    raise QMError("{}请求已提交，尚未确认睡觉打卡".format(label))
+                return Result(key, name, True, "{}已打卡，等待起床时段".format(label))
+            if status != wake_done:
+                self._checkin_data("EndSleep", param)
+                after = self._checkin_data("SleepMainPage")
+                if after.get("ActID") != data["ActID"] or str(after.get("sStatus")) != wake_done:
+                    raise QMError("{}请求已提交，尚未确认起床打卡".format(label))
+                task = after.get("sleepTask")
+            reward = self._checkin_data("GetSleepPrize", param)
+            coin_fields = ("awardValue", "RewardGold", "coinNum", "rewardCoins")
+            coins = _dig_int(reward, coin_fields)
+            if coins <= 0 and isinstance(reward.get("reply"), dict):
+                coins = _dig_int(reward["reply"], coin_fields)
+            if coins > 0:
+                return Result(key, name, True, "{}基础奖励 +{} 金币".format(label, coins), coins=coins)
+            # 起床打卡和奖品到账是两个状态。空领奖回包要靠任务状态复查。
+            after = self._checkin_data("SleepMainPage")
+            updated = after.get("sleepTask")
+            if (after.get("ActID") == data["ActID"] and isinstance(task, dict)
+                    and isinstance(updated, dict) and task.get("ID")
+                    and str(task.get("State")) == "2" and updated.get("ID") == task["ID"]
+                    and str(updated.get("State")) == "3"):
+                return Result(key, name, True, "{}基础奖励已领（接口未返回实际金额）".format(label))
+            raise QMError("{}已起床打卡，领奖已提交，尚未确认到账".format(label))
+        except LoginExpired:
+            raise
+        except QMError as exc:
+            return self._checkin_failure(key, exc)
+
     def _pending_app_tasks(self, module, types):
         task_types = {str(task_type) for task_type in types}
         pending = sum(task.get("State") in (1, "1") and str(task.get("Type")) in task_types
@@ -2330,8 +2619,422 @@ class AppTasks(object):
                         "待在官方 App 完成 {} 项".format(pending), skipped=True)
         return self._with_query_status(result, self._floor_failures, len(FLOOR_PAGES))
 
+    # ---------------- App 行为类任务（收藏 / 关注） ----------------
+    # 服务端只认「真的做过动作」：用 App 端同款通道（ct/cv/mesh）调客户端同款接口，
+    # 就能把 State 1(待做) 推成 2(可领)。链路参考 qqmusic.js 每日任务：
+    # 查原状态 -> 做动作 -> 1.5s×4 重查 -> 没变就撤销本次临时动作。
+    # 领奖不由这里做，交给排在后面的 app_task_claim。
+
+    @staticmethod
+    def _behavior_kind(task):
+        task_id = str(task.get("ID") or "")
+        for kind, want in APP_BEHAVIOR_TASK_IDS.items():
+            if task_id == want:
+                return kind
+        try:
+            task_type = int(task.get("Type") or 0)
+        except (TypeError, ValueError):
+            task_type = 0
+        for kind, want in APP_BEHAVIOR_TYPES.items():
+            if task_type == want:
+                return kind
+        return APP_BEHAVIOR_TYP_IDS.get(str(task.get("TaskActTypID") or ""), "")
+
+    @staticmethod
+    def _behavior_status(value):
+        if value is True or value == 1 or value == "1" or value == "true":
+            return True
+        if value is False or value == 0 or value == "0" or value == "false":
+            return False
+        return None
+
+    @classmethod
+    def _behavior_target_status(cls, root, target):
+        """递归找与 target 对应的状态值（同 qqmusic.js readTargetStatus）。"""
+        target = str(target)
+        stack, seen = [root], 0
+        while stack and seen < 4000:
+            seen += 1
+            value = stack.pop()
+            if isinstance(value, dict):
+                if target in value:
+                    got = cls._behavior_status(value[target])
+                    if got is not None:
+                        return got
+                for key in ("id", "userid", "userId", "mid", "singerMID", "singerMid"):
+                    if str(value.get(key) or "") == target:
+                        for sk in ("status", "follow", "followed", "isFollow",
+                                   "fav", "isFav", "operation", "oper"):
+                            if sk in value:
+                                got = cls._behavior_status(value[sk])
+                                if got is not None:
+                                    return got
+                for item in value.values():
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+            elif isinstance(value, list):
+                stack.extend(value)
+        return None
+
+    @classmethod
+    def _behavior_follow_status(cls, data, target, maps=None):
+        """从 FollowStatus / cgi_qry_concern_status 的 data 读关注状态（None=未知）。
+
+        maps 只在「单目标查询」的接口约定下传入：全响应恰好一条 status 时才采用
+        （qqmusic.js readSingleMappedStatus 的语义）。未传 maps 时不做单值猜测。
+        """
+        if not isinstance(data, dict):
+            return None
+        target = str(target)
+        got = cls._behavior_target_status(data, target)
+        if got is not None:
+            return got
+        if not maps:
+            return None
+        entries = []
+        for key in maps:
+            mapping = data.get(key)
+            if isinstance(mapping, dict):
+                entries.extend(mapping.values())
+        if len(entries) != 1:
+            return None
+        return cls._behavior_status(entries[0])
+
+    @staticmethod
+    def _behavior_app_ok(node):
+        """App 通道的业务成功判定（同 qqmusic.js appRequestSucceeded）。"""
+        if not isinstance(node, dict) or node.get("code") not in (0, "0", None):
+            return False
+        data = node.get("data")
+        if not isinstance(data, dict):
+            return True
+        for key in ("retCode", "RetCode", "ret", "Ret", "code"):
+            if key in data and str(data.get(key)) != "0":
+                return False
+        if isinstance(data.get("result"), (int, str)) and str(data.get("result")) != "0":
+            return False
+        return True
+
+    @staticmethod
+    def _behavior_values(root, keys):
+        out, stack = [], [root]
+        while stack:
+            value = stack.pop()
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key in keys and isinstance(item, (str, int)) and not isinstance(item, bool):
+                        out.append(str(item))
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+            elif isinstance(value, list):
+                stack.extend(value)
+        return out
+
+    def _favorite_song_candidates(self):
+        node = self.c.mina("music.musicToplist.Toplist", "GetDetail",
+                           {"topId": 26, "offset": 0, "num": 10, "withTags": True})
+        body = ((node.get("data") or {}).get("data") or {})
+        out = []
+        for song in body.get("song") or []:
+            try:
+                out.append({"songId": int(song.get("songId")),
+                            "songType": int(song.get("songType") or 0)})
+            except (TypeError, ValueError):
+                continue
+        random.shuffle(out)
+        return out
+
+    def _search_behavior_candidates(self, search_type):
+        node = self.c.app("music.search.SearchCgiService", "DoSearchForQQMusicMobile", {
+            "query": "音乐", "highlight": 1, "searchid": "", "sub_searchid": 0,
+            "search_type": search_type, "sin": 0, "ein": 29, "page_num": 1,
+            "num_per_page": 15, "cat": 2, "grp": 1, "remoteplace": "txt.mqq.all",
+            "multi_zhida": 1,
+        }, ct=1, cv=200605)
+        if not self._behavior_app_ok(node):
+            return []
+        data = node.get("data") or {}
+        if search_type == 4:
+            return [v for v in self._behavior_values(data, ("dissid",)) if v.isdigit()]
+        return [v for v in self._behavior_values(data, ("mid", "singerMID", "singer_mid"))
+                if re.fullmatch(r"[A-Za-z0-9]{10,20}", v)]
+
+    def _favorite_playlist_candidates(self):
+        out = list(APP_BEHAVIOR_CANDIDATES["favorite_playlist"])
+        try:
+            out.extend(self._search_behavior_candidates(4))
+        except Exception as exc:                        # noqa: BLE001
+            self.log.warn("歌单候选搜索失败：{}".format(redact(str(exc))[:80]))
+        return list(dict.fromkeys(out))
+
+    def _favorite_audiobook_candidates(self):
+        out = list(APP_BEHAVIOR_CANDIDATES["favorite_audiobook"])
+        try:
+            node = self.c.app("music.longRadio.LongRadioContent", "GetChannelPageV2", {
+                "tabIndex": -1, "abt": "39445_39445003", "splashEndInterval": -1,
+                "categoryId": "42800344", "page": 1,
+            }, ct=1, cv=200605)
+            if self._behavior_app_ok(node):
+                for v in self._behavior_values(node.get("data") or {},
+                                               ("albumID", "albumId", "album_id",
+                                                "radioID", "radioId", "radio_id")):
+                    if v.isdigit() and 6 <= len(v) <= 12:
+                        out.append(v)
+        except Exception as exc:                        # noqa: BLE001
+            self.log.warn("有声书候选搜索失败：{}".format(redact(str(exc))[:80]))
+        return list(dict.fromkeys(out))
+
+    def _singer_candidates(self):
+        out = list(APP_BEHAVIOR_CANDIDATES["follow_singer"])
+        try:
+            out.extend(self._search_behavior_candidates(7))
+        except Exception as exc:                        # noqa: BLE001
+            self.log.warn("歌手候选搜索失败：{}".format(redact(str(exc))[:80]))
+        return list(dict.fromkeys(out))
+
+    def _add_favorite_song(self, song):
+        node = self.c.app("music.musicasset.PlaylistDetailWrite", "AddSonglist", {
+            "dirId": 201, "tid": 0, "bFmtUtf8": True,
+            "v_songInfo": [{"songId": song["songId"], "songType": song["songType"]}],
+        }, ct=1, cv=200605)
+        data = node.get("data") or {}
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        entries = result.get("songlist") if isinstance(result.get("songlist"), list) else []
+        entry = next((item for item in entries if isinstance(item, dict)
+                      and str(item.get("songId") or item.get("backendSongId")) == str(song["songId"])), None)
+        if not isinstance(entry, dict) or "existed" not in entry:
+            return None
+        try:
+            existed = int(entry.get("existed"))
+        except (TypeError, ValueError):
+            return None
+        return existed == 0        # True=本次新加，False=原本已收藏
+
+    def _remove_favorite_song(self, song):
+        try:
+            node = self.c.app("music.musicasset.PlaylistDetailWrite", "DelSonglist", {
+                "dirId": 201, "tid": 0, "bFmtUtf8": True,
+                "v_songInfo": [{"songId": song["songId"], "songType": song["songType"]}],
+            }, ct=1, cv=200605)
+            return self._behavior_app_ok(node)
+        except Exception as exc:                        # noqa: BLE001
+            self.log.warn("撤销临时收藏歌曲失败：{}".format(redact(str(exc))[:80]))
+            return False
+
+    def _wait_task_state(self, task_id, want=2):
+        """动作后 1.5s×4 重查任务（只读），看 State 是否到 want。"""
+        for _ in range(4):
+            time.sleep(1.5)
+            self._cache = None
+            for item in self.tasks():
+                if str(item.get("ID")) == str(task_id):
+                    if str(item.get("State")) == str(want):
+                        return True
+                    break
+        return False
+
+    def _try_favorite_song(self, task):
+        try:
+            candidates = self._favorite_song_candidates()
+        except Exception as exc:                        # noqa: BLE001
+            return False, "候选获取失败：{}".format(redact(str(exc))[:60])
+        tried = 0
+        last_note = ""
+        for song in candidates:
+            try:
+                added = self._add_favorite_song(song)
+            except Exception as exc:                    # noqa: BLE001
+                self.log.warn("收藏歌曲 {} 失败：{}".format(song["songId"], redact(str(exc))[:60]))
+                continue
+            if added is None:
+                return False, "返回结构未知，放弃"
+            if added is not True:
+                continue                                # 原本已收藏，换一个候选
+            tried += 1
+            try:
+                ready = self._wait_task_state(task.get("ID"))
+            except Exception as exc:                    # noqa: BLE001
+                ready = False
+                self.log.warn("任务状态复查异常：{}".format(redact(str(exc))[:60]))
+            cleaned = self._remove_favorite_song(song)
+            note = "临时收藏已撤销" if cleaned else "临时收藏撤销失败，可能仍有残留"
+            if ready:
+                return True, "已自动完成：{}（{}）".format(_app_task_label(task), note)
+            last_note = note
+            self.log.warn("收藏歌曲 {} 后任务状态未更新，换下一首候选".format(song["songId"]))
+        if tried:
+            return False, "任务状态未更新（已试 {} 首候选，{}）".format(tried, last_note)
+        return False, "没找到可收藏的歌曲"
+
+    def _try_favorite_playlist(self, task):
+        for playlist_id in self._favorite_playlist_candidates():
+            try:
+                node = self.c.app("music.follow.FollowStatus", "QueryFollowStatus",
+                                  {"type": 500, "id": str(playlist_id)}, ct=1, cv=200605)
+                if not self._behavior_app_ok(node):
+                    continue
+                status = self._behavior_follow_status(node.get("data") or {}, playlist_id,
+                                                           ("m_user_status", "m_singer_status"))
+                if status is not False:
+                    continue                            # 已收藏或状态未知
+                node = self.c.app("music.musicasset.PlaylistFavWrite", "FavPlaylist",
+                                  {"v_playlistId": [int(playlist_id)]}, ct=1, cv=200605)
+                if not self._behavior_app_ok(node):
+                    continue
+            except Exception as exc:                    # noqa: BLE001
+                self.log.warn("收藏歌单 {} 失败：{}".format(playlist_id, redact(str(exc))[:60]))
+                continue
+            try:
+                ready = self._wait_task_state(task.get("ID"))
+            except Exception as exc:                    # noqa: BLE001
+                ready = False
+                self.log.warn("任务状态复查异常：{}".format(redact(str(exc))[:60]))
+            try:
+                self.c.app("music.musicasset.PlaylistFavWrite", "CancelFavPlaylist",
+                           {"v_playlistId": [int(playlist_id)]}, ct=1, cv=200605)
+                cleaned = True
+            except Exception as exc:                    # noqa: BLE001
+                cleaned = False
+                self.log.warn("撤销临时收藏歌单失败：{}".format(redact(str(exc))[:60]))
+            note = "临时收藏已撤销" if cleaned else "临时收藏撤销失败，可能仍有残留"
+            if ready:
+                return True, "已自动完成：{}（{}）".format(_app_task_label(task), note)
+            return False, "任务状态未更新（{}）".format(note)
+        return False, "没找到可收藏的歌单"
+
+    def _try_favorite_audiobook(self, task):
+        for book_id in self._favorite_audiobook_candidates():
+            try:
+                node = self.c.app("music.follow.FollowStatus", "QueryFollowStatus",
+                                  {"type": 400, "id": str(book_id)}, ct=1, cv=200605)
+                if not self._behavior_app_ok(node):
+                    continue
+                status = self._behavior_follow_status(node.get("data") or {}, book_id,
+                                                           ("m_user_status", "m_singer_status"))
+                if status is not False:
+                    continue
+                node = self.c.app("music.favorSystemWrite.FavorSystem", "do_favor",
+                                  {"reqtype": 1, "fav_type": 1, "vec_id": [str(book_id)]},
+                                  ct=23, cv=0)
+                if not self._behavior_app_ok(node):
+                    continue
+            except Exception as exc:                    # noqa: BLE001
+                self.log.warn("收藏有声书 {} 失败：{}".format(book_id, redact(str(exc))[:60]))
+                continue
+            try:
+                ready = self._wait_task_state(task.get("ID"))
+            except Exception as exc:                    # noqa: BLE001
+                ready = False
+                self.log.warn("任务状态复查异常：{}".format(redact(str(exc))[:60]))
+            try:
+                self.c.app("music.favorSystemWrite.FavorSystem", "do_favor",
+                           {"reqtype": 2, "fav_type": 1, "vec_id": [str(book_id)]},
+                           ct=23, cv=0)
+                cleaned = True
+            except Exception as exc:                    # noqa: BLE001
+                cleaned = False
+                self.log.warn("撤销临时收藏有声书失败：{}".format(redact(str(exc))[:60]))
+            note = "临时收藏已撤销" if cleaned else "临时收藏撤销失败，可能仍有残留"
+            if ready:
+                return True, "已自动完成：{}（{}）".format(_app_task_label(task), note)
+            return False, "任务状态未更新（{}）".format(note)
+        return False, "没找到可收藏的有声书"
+
+    def _try_follow_singer(self, task):
+        for mid in self._singer_candidates():
+            try:
+                node = self.c.app("music.concern.ConcernSystem", "cgi_qry_concern_status",
+                                  {"vec_userinfo": [{"usertype": 1, "userid": mid}]},
+                                  ct=1, cv=200605)
+                if not self._behavior_app_ok(node):
+                    continue
+                status = self._behavior_follow_status(node.get("data") or {}, mid,
+                                                           ("map_singer_status", "map_user_status"))
+                if status is not False:
+                    continue
+                node = self.c.app("music.concern.ConcernSystem", "cgi_concern_user_v2", {
+                    "bussinesstype": "", "source": 137, "opertype": 0, "bussinessid": "",
+                    "userinfo": {"userid": mid, "usertype": 1},
+                }, ct=23, cv=0)
+                if not self._behavior_app_ok(node):
+                    continue
+            except Exception as exc:                    # noqa: BLE001
+                self.log.warn("关注歌手 {} 失败：{}".format(mid, redact(str(exc))[:60]))
+                continue
+            try:
+                ready = self._wait_task_state(task.get("ID"))
+            except Exception as exc:                    # noqa: BLE001
+                ready = False
+                self.log.warn("任务状态复查异常：{}".format(redact(str(exc))[:60]))
+            try:
+                self.c.app("music.concern.ConcernSystem", "cgi_concern_user_v2", {
+                    "bussinesstype": "", "source": 137, "opertype": 1, "bussinessid": "",
+                    "userinfo": {"userid": mid, "usertype": 1},
+                }, ct=23, cv=0)
+                cleaned = True
+            except Exception as exc:                    # noqa: BLE001
+                cleaned = False
+                self.log.warn("撤销临时关注歌手失败：{}".format(redact(str(exc))[:60]))
+            note = "临时关注已撤销" if cleaned else "临时关注撤销失败，可能仍有残留"
+            if ready:
+                return True, "已自动完成：{}（{}）".format(_app_task_label(task), note)
+            return False, "任务状态未更新（{}）".format(note)
+        return False, "没找到可关注的歌手"
+
+    def _try_behavior_task(self, task):
+        kind = self._behavior_kind(task)
+        if kind == "favorite_song":
+            return self._try_favorite_song(task)
+        if kind == "favorite_playlist":
+            return self._try_favorite_playlist(task)
+        if kind == "favorite_audiobook":
+            return self._try_favorite_audiobook(task)
+        if kind == "follow_singer":
+            return self._try_follow_singer(task)
+        return False, "不支持的行为类型"
+
     def app_task_report(self, check_only: bool = False) -> Result:
-        return self._pending_app_tasks("app_task_report", BEHAVIOR_TYPES)
+        """App 行为类任务：自动收藏歌曲/歌单/有声书、关注歌手，把 State 1 推成 2。"""
+        name = MODULE_LABELS.get("app_task_report", "App行为任务")
+        tasks = self.tasks()
+        behavior = {str(k) for k in BEHAVIOR_TYPES}
+        pending = [t for t in tasks
+                   if t.get("State") in (1, "1") and str(t.get("Type")) in behavior]
+        supported = [t for t in pending if self._behavior_kind(t)]
+        if not supported:
+            return self._pending_app_tasks("app_task_report", BEHAVIOR_TYPES)
+        if check_only:
+            labels = "、".join(str(_app_task_label(t)) for t in supported[:8])
+            res = Result("app_task_report", name, True,
+                         "体检：可自动完成 {} 项：{}；待在官方 App 完成 {} 项".format(
+                             len(supported), labels, len(pending) - len(supported)),
+                         skipped=True)
+            return self._with_query_status(res, self._floor_failures, len(FLOOR_PAGES))
+
+        done, fails = [], []
+        for task in supported:
+            try:
+                ok, detail = self._try_behavior_task(task)
+            except Exception as exc:                    # noqa: BLE001
+                ok, detail = False, "异常：{}".format(redact(str(exc))[:80])
+            if ok:
+                done.append(str(_app_task_label(task)))
+            else:
+                fails.append("{}（{}）".format(_app_task_label(task), detail))
+
+        res = Result("app_task_report", name, not fails, "")
+        if done:
+            res.detail = "已自动完成 {} 项：{}".format(len(done), "、".join(done[:8]))
+        if fails:
+            tail = "失败 {} 项：{}".format(len(fails), "、".join(fails[:4]))
+            res.detail = "{}；{}".format(res.detail, tail) if res.detail else tail
+        if not res.detail:
+            res.detail = "没有可自动完成的 App 行为任务"
+        left = sum(1 for t in self.tasks()
+                   if t.get("State") in (1, "1") and str(t.get("Type")) in behavior
+                   and self._behavior_kind(t))
+        res.detail += "；仍待 App 完成 {} 项".format(left)
+        return self._with_query_status(res, self._floor_failures, len(FLOOR_PAGES))
 
     def app_ad_task(self, check_only: bool = False) -> Result:
         return self._pending_app_tasks("app_ad_task", AD_TYPES)
@@ -2377,8 +3080,9 @@ MODULE_ORDER = [
     "fan_guard",
     "fan_auto",
     "fan_tasks",
-    "app_task_claim",
+    "fan_album",
     "app_task_report",
+    "app_task_claim",
     "app_ad_task",
     "task_center_sign",
     "vip_sign",
@@ -2390,6 +3094,8 @@ MODULE_ORDER = [
     "monthly_gift",
     "vip_lottery",
     "daily_task_claim",
+    "meal_checkin",
+    "sleep_checkin",
     "coin_lottery_draw",
 ]
 
