@@ -635,6 +635,8 @@ def collect_tasks(session, progress, deadline):
     topic_csrf = csrf
     previous = None
     topic_started = refreshed = monotonic()
+    started_at = monotonic()
+    next_status = 0
     while monotonic() < deadline:
         read_done = progress['read'].count >= progress['read'].goal
         online_done = progress['online'].complete
@@ -671,6 +673,13 @@ def collect_tasks(session, progress, deadline):
                     print('当前帖子在账户页没有带来阅读进度，换下一篇。', flush=True)
                     topic = None
                     heartbeat = ''
+        elapsed = monotonic() - started_at
+        if elapsed >= next_status:
+            print('在线挂机：已 %d 秒（%02d:%02d），在线 %d/%d 分钟，阅读 %d/%d 篇' % (
+                int(elapsed), int(elapsed) // 60, int(elapsed) % 60,
+                progress['online'].count, progress['online'].goal,
+                progress['read'].count, progress['read'].goal), flush=True)
+            next_status = elapsed + 30
         wait_left = deadline - monotonic()
         if wait_left <= 0:
             break

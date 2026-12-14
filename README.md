@@ -108,7 +108,9 @@ curl -s http://127.0.0.1:8191/            # {"status":"ok","message":"flaresolve
 
 `fs_mini.py` 用常驻单 Chromium + 页面内 `fetch`（AJAX）提交 `/actions/community`：纯 HTTP 客户端的 POST 会被 `cf-mitigated: challenge` 拦，浏览器导航式提交又只回 `unread` 不记经验；只有带 `X-Requested-With: XMLHttpRequest` 的 fetch 才真正入账在线/阅读。`fs_mini.py` 每请求约 3 秒。
 
-主脚本运行前取 `openorigin_daily.lock` 文件锁（`OPENORIGIN_LOCK` 可改路径），另一个实例在跑时直接跳过；deadline 会传进候选贴枚举（不会超时后还翻页）；结尾打印一行 `运行摘要：在线=60/60 阅读=10/10 耗时=…s 结果=达标`。
+主脚本运行前取 `openorigin_daily.lock` 文件锁（`OPENORIGIN_LOCK` 可改路径），另一个实例在跑时直接跳过；deadline 会传进候选贴枚举（不会超时后还翻页）；在线任务每 30 秒打一行 `在线挂机：已 30 秒（00:30），在线 12/60 分钟，阅读 3/10 篇`；结尾打印一行 `运行摘要：在线=60/60 阅读=10/10 耗时=…s 结果=达标`。
+
+日志在青龙 UI 的「日志」页看，文件在 `/ql/data/log/YG224586_QingLong_O站每日任务/<日期时间>.log`。
 
 回归测试：`python test_openorigin.py`（业务逻辑），`python _it_cf.py`（验证→取通行证→重试→缓存复用，
 真实 curl_cffi 走 socket），`python _it_paste.py`（直接粘贴 cf_clearance）。
