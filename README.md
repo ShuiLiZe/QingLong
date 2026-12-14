@@ -20,8 +20,21 @@
 
 ## 根目录单文件任务
 
-- `QQ音乐签到.py` 每天 08:05 执行，读取 `QQMUSIC_CK` 或 `/ql/data/qqmusic/ck.txt`。用 `--check` 体检。凭证过期时用 `login` 子命令扫码（手机 QQ 确认，自动写回 ck，无需抓包）；Windows 设备工具使用 `device` 和 `device-daily` 子命令，分别支持 `--help`。
+- `QQ音乐签到.py` 每天 08:05 执行，读取 `QQMUSIC_CK` 或 `/ql/data/qqmusic/ck.txt`。用 `--check` 体检。凭证过期时用 `login` 子命令扫码（手机 QQ 确认，自动写回 ck，无需抓包）。
   乐迷模块 `fan_auto` 默认在 `fan_guard` 后运行。单独运行用 `python3 QQ音乐签到.py --only fan_auto`，追加 `--check --no-push` 可只查询。每个账号默认有 300 秒处理勋章，可通过 `QQMUSIC_FAN_BUDGET` 调整；设置 `QQMUSIC_MODULES=-fan_auto` 可关闭。
+  吃饭和睡觉打卡默认关闭，可在青龙另建定时任务。定时规则按北京时间配置，两项都支持追加 `--check` 查看当前状态。
+
+  | 活动 | 青龙命令 | 定时规则 |
+  | --- | --- | --- |
+  | 吃饭补贴 | `python3 QQ音乐签到.py --only meal_checkin --no-push` | `10 6,11,17,21 * * *` |
+  | 睡觉和起床打卡 | `python3 QQ音乐签到.py --only sleep_checkin --no-push` | `5 6,12,14,21 * * *` |
+
+  吃饭补贴以接口当天返回的饭点为准。睡觉模块在服务端开放时提交对应的睡觉或起床打卡，起床后尝试领取基础奖励。若服务端要求在 App 内验证，日志会提示。广告加奖需在 App 内完成。
+
+  `fan_album` 默认关闭，只收藏「收藏新歌(限时)」任务指定的专辑。先用 `python3 QQ音乐签到.py --only fan_tasks --check --no-push` 查看歌手、专辑编号和进度；把编号写入 `QQMUSIC_FAN_ALBUM_ID`，或填 `auto` 让每次运行挑一张尚未收藏的任务专辑。首次运行会把专辑加入本人收藏，日志会给出收藏列表复查结果和本勋章乐迷值变化。指定编号时，已收藏的专辑会跳过。`auto` 每次重新挑选，下一次运行可能收藏另一张。青龙命令为 `python3 QQ音乐签到.py --only fan_album --no-push`，追加 `--check` 可先查看本次会选哪张。
+
+  App 行为类任务 `app_task_report` 默认关闭：用 App 同款通道模拟收藏歌曲（Type 8）、收藏歌单（9）、收藏有声书（36）、关注歌手（13），动作成功后会撤销临时收藏并重查任务状态，可领奖励由 `app_task_claim` 统一领取。单独运行用 `python3 QQ音乐签到.py --only app_task_report --no-push`，追加 `--check` 只查看待办不动作；设置 `QQMUSIC_MODULES=+app_task_report` 可在日常运行中启用。其余 App 限定任务（听歌、分享、看视频广告）仍会如实显示「待在官方 App 完成 N 项」。
+
 - `O站每日任务.py` 每天 08:15 执行，读取 `OPENORIGIN_COOKIE`。用 `--check-only` 查看进度。
 - `Tekqart每日打卡.py` 每天 08:35 执行，读取 `TEKQART_COOKIE`。用 `--check` 查看状态。
 
