@@ -15,6 +15,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -24,6 +25,7 @@ import requests
 SITE = 'https://www.tekqart.com'
 HOME = SITE + '/'
 PAGE = HOME + 'plugin.php?id=zqlj_sign'
+CREDIT_PAGE = HOME + 'home.php?mod=spacecp&ac=credit&showcredit=1'
 TIMEOUT = (8, 20)
 HOST = 'www.tekqart.com'
 
@@ -347,14 +349,90 @@ def _call(session, url, stage, recover=True, **kwargs):
     return response
 
 
-def account_button(session):
+def account_page(session):
+    html = _call(session, PAGE, '读取打卡页 GET /plugin.php?id=zqlj_sign').content.decode('utf-8', 'replace')
     page = SignPage()
-    page.feed(_call(session, PAGE, '读取打卡页 GET /plugin.php?id=zqlj_sign').content.decode('utf-8', 'replace'))
+    page.feed(html)
     if not page.logged:
         raise RuntimeError('无法确认账号登录，请检查论坛 Cookie。')
     if len(page.actions) != 1:
         raise RuntimeError('没有识别到唯一的账号打卡按钮。')
-    return page.actions[0]
+    return page, html
+
+
+def account_button(session):
+    return account_page(session)[0].actions[0]
+
+
+_CHECKIN_FIELDS = ('最近打卡', '本月打卡', '连续打卡', '累计打卡', '累计奖励',
+                   '最近奖励', '当前打卡等级')
+
+
+def _checkin_block(html):
+    match = re.search(r'<strong>\s*我的打卡动态\s*</strong>(.*?)</ul>', html, re.S)
+    return match.group(1) if match else ''
+
+
+def _page_field(html, label):
+    match = re.search(re.escape(label) + r'\s*[:：]\s*([^<]+)', html)
+    return ' '.join(match.group(1).split()) if match else ''
+
+
+def parse_checkin_stats(html):
+    """解析「我的打卡动态」块；只取本账号的数字。"""
+    block = _checkin_block(html)
+    if not block:
+        return {}
+    stats = {}
+    for label in _CHECKIN_FIELDS:
+        value = _page_field(block, label)
+        if value:
+            stats[label] = value
+    match = re.search(r'id="extcreditmenu"[^>]*>\s*积分\s*[:：]\s*([\d,]+)', html)
+    if match:
+        stats['积分'] = match.group(1).replace(',', '')
+    return stats
+
+
+def parse_credit_stats(html):
+    """积分页的当前经验值等字段；经验值和总积分是两列。"""
+    stats = {}
+    for label in ('经验值', '贡献度', '论坛币', '积分'):
+        match = re.search(r'<em>\s*' + re.escape(label) + r'\s*[:：]\s*</em>\s*([0-9,]+)', html)
+        if match:
+            stats[label] = match.group(1).replace(',', '')
+    return stats
+
+
+def read_credit_stats(session):
+    response = _call(session, CREDIT_PAGE, '读取积分页 GET ' + CREDIT_PAGE)
+    return parse_credit_stats(response.content.decode('utf-8', 'replace'))
+
+
+def format_checkin_detail(stats):
+    if not stats:
+        return ''
+    bits = []
+    if stats.get('最近奖励') is not None:
+        bits.append('本次获得：' + stats['最近奖励'])
+    if stats.get('经验值') is not None:
+        bits.append('当前经验：' + stats['经验值'] + ' 点')
+    if stats.get('积分') is not None:
+        bits.append('总积分：' + stats['积分'])
+    for label in ('最近打卡', '本月打卡', '连续打卡', '累计打卡', '累计奖励', '当前打卡等级'):
+        if stats.get(label):
+            bits.append(label + '：' + stats[label])
+    return '；'.join(bits)
+
+
+def with_checkin_detail(base, session, html):
+    stats = parse_checkin_stats(html)
+    try:
+        stats.update(read_credit_stats(session))
+    except (ValueError, OSError, requests.RequestException) as exc:
+        print('读取积分页失败：' + str(exc), file=sys.stderr)
+    detail = format_checkin_detail(stats)
+    return base + ('\n' + detail if detail else '')
 
 
 def run(check_only):
@@ -365,9 +443,10 @@ def run(check_only):
     session = build_session()
     apply_cookies(session, pairs)
 
-    label, action = account_button(session)
+    page, page_html = account_page(session)
+    label, action = page.actions[0]
     if label == '今日已打卡':
-        return label
+        return with_checkin_detail(label, session, page_html)
     if label != '点击打卡':
         raise RuntimeError('账号按钮状态未知。')
     if not onsite(action):
@@ -383,11 +462,12 @@ def run(check_only):
     except (OSError, requests.RequestException):
         print('提交连接中断，将只读回查账号状态。', file=sys.stderr)
     try:
-        confirmed = account_button(session)[0] == '今日已打卡'
+        confirmed_page, confirmed_html = account_page(session)
+        confirmed = confirmed_page.actions[0][0] == '今日已打卡'
     except (RuntimeError, OSError, requests.RequestException) as exc:
         raise RuntimeError(f'提交结果待确认，回查失败：{exc}') from None
     if confirmed:
-        return '打卡成功，账号按钮已显示“今日已打卡”。'
+        return with_checkin_detail('打卡成功，账号按钮已显示“今日已打卡”。', session, confirmed_html)
     if challenge is not None:
         raise challenge
     raise RuntimeError('已提交一次，网站未确认今日打卡。')
@@ -488,9 +568,22 @@ def _self_test_tekqart():
         out = ['<html><body>']
         if logged:
             out.append('<a href="member.php?mod=logging&action=logout&formhash=f">退出</a>')
+        out.append('<a id="extcreditmenu" href="home.php?mod=spacecp&amp;ac=credit&amp;showcredit=1">积分: 2634</a>')
         out.append(f'<a href="plugin.php?id=zqlj_sign&amp;sign=tok123" class="btna">{label}</a>')
-        out.append('</body></html>')
+        out.append('<div class="bm"><div class="bm_h cl"><strong>我的打卡动态</strong></div>'
+                   '<div class="bm_c"><ul class="xl xl1">'
+                   '<li>最近打卡：2026-12-15 01:17:57</li>'
+                   '<li>本月打卡：3天</li><li>连续打卡：2天</li><li>累计打卡：4天</li>'
+                   '<li>累计奖励：60经验值</li>'
+                   '<li>最近奖励：13经验值</li><li>当前打卡等级：初来乍到</li>'
+                   '</ul></div></div></body></html>')
         return ''.join(out)
+
+
+    def credit_html():
+        return ('<ul class="creditl"><li class="xi1 cl"><em> 经验值: </em>2364 点</li>'
+                '<li><em> 贡献度: </em>0 点</li><li><em> 论坛币: </em>0 元</li>'
+                '<li><em>积分: </em>2634</li></ul>')
 
 
     class Session:
@@ -506,6 +599,8 @@ def _self_test_tekqart():
             self.gets.append(url)
             if url == daily.PAGE:
                 return Response(html(self.label, self.logged))
+            if url == daily.CREDIT_PAGE:
+                return Response(credit_html())
             if 'sign=' in url:
                 self.sign_calls += 1
                 self.label = '今日已打卡'
@@ -530,6 +625,13 @@ def _self_test_tekqart():
     p.feed(html())
     assert p.logged and len(p.actions) == 1 and p.actions[0][0] == '点击打卡'
     assert p.actions[0][1] == 'https://www.tekqart.com/plugin.php?id=zqlj_sign&sign=tok123'
+    stats = daily.parse_checkin_stats(html())
+    assert stats['最近奖励'] == '13经验值' and stats['积分'] == '2634'
+    assert stats['当前打卡等级'] == '初来乍到'
+    assert daily.parse_credit_stats(credit_html())['经验值'] == '2364'
+    assert daily.parse_credit_stats(credit_html())['积分'] == '2634'
+    assert daily.parse_checkin_stats('<html></html>') == {}
+    assert daily.parse_credit_stats('<html></html>') == {}
 
     # 2) check-only: reports pending, does not submit
     s = Session()
@@ -540,11 +642,13 @@ def _self_test_tekqart():
     s = Session()
     code, out = run(s)
     assert code == 0 and '打卡成功' in out and s.sign_calls == 1 and s.label == '今日已打卡'
+    assert '本次获得：13经验值' in out and '当前经验：2364 点' in out and '总积分：2634' in out
 
     # 4) already signed: no submit
     s = Session(label='今日已打卡')
     code, out = run(s)
-    assert code == 0 and out.strip() == '今日已打卡' and s.sign_calls == 0
+    assert code == 0 and out.strip().startswith('今日已打卡') and s.sign_calls == 0
+    assert '本次获得：13经验值' in out and '当前经验：2364 点' in out
 
     # 5) guest page rejected before any submit
     s = Session(logged=False)
@@ -663,6 +767,20 @@ def _self_test_tekqart():
     cs = ChallengeOnSubmit()
     code, out = run(cs)
     assert code == 1 and cs.sign_calls == 1 and 'Cloudflare' in out
+
+    # 14) 积分页失败只降级经验信息，不影响已确认的打卡成功
+    class CreditFail(Session):
+        def get(self, url, **kwargs):
+            if url == daily.CREDIT_PAGE:
+                raise requests.Timeout('timeout')
+            return super().get(url, **kwargs)
+
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code, out = run(CreditFail())
+    assert code == 0 and '打卡成功' in out and '本次获得：13经验值' in out
+    assert '当前经验' not in out and '读取积分页失败' in err.getvalue()
 
     print('All tekqart scenarios passed')
     return 0
