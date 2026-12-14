@@ -853,7 +853,20 @@ def main():
     parser.add_argument('--wait-minutes', type=int, default=110, help='浏览任务最长运行分钟数（默认 110）')
     parser.add_argument('--diagnose', action='store_true', help='打印各端点 HTTP 状态与 Cloudflare 头，定位卡点')
     parser.add_argument('--refresh-cf', action='store_true', help='通过 FlareSolverr 刷新 cf_clearance 并写入缓存')
+    parser.add_argument('--self-test', action='store_true', help='内置回归测试（原 test_openorigin.py）')
+    parser.add_argument('--it-cf', action='store_true', help='内置集成验证（原 _it_cf.py）')
+    parser.add_argument('--it-paste', action='store_true', help='内置集成验证（原 _it_paste.py）')
+    parser.add_argument('--solver', action='store_true', help='启动内置 flaresolverr-mini（原 fs_mini.py）')
     args = parser.parse_args()
+    if args.solver:
+        _solver_main()
+        return 0
+    if args.self_test:
+        return _self_test_openorigin()
+    if args.it_cf:
+        return _it_cf()
+    if args.it_paste:
+        return _it_paste()
     if not 1 <= args.wait_minutes <= 240:
         parser.error('--wait-minutes 取值范围为 1 到 240。')
     lock_handle = None
@@ -921,6 +934,476 @@ def main():
                 close()
             except Exception:
                 pass
+
+
+# ===== 内置回归测试（原 test_openorigin.py）=====
+def _self_test_openorigin():
+    """内置回归测试（原 test_openorigin.py），不联网。"""
+    import contextlib
+    import io
+    from unittest.mock import patch
+
+    daily = sys.modules[__name__]
+    class Response:
+        def __init__(self, html='', payload=None):
+            self.content = html.encode()
+            self.payload = payload
+            self.status_code = 200
+            self.is_redirect = False
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.payload
+
+
+    class Session:
+        def __init__(self, guest=False, online=12, read=4):
+            self.cookies = daily.requests.cookies.RequestsCookieJar()
+            self.guest = guest
+            self.signed = False
+            self.online = online
+            self.read = read
+            self.credited_topics = set()
+            self.actions = []
+            self.polls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def get(self, url, **kwargs):
+            assert kwargs['allow_redirects'] is False
+            path = url.replace(daily.SITE, '')
+            if self.guest:
+                return Response('<html></html>')
+            if path == '/':
+                return Response('<meta name="csrf-token" content="tok"><body data-auto-visit="1">'
+                                f'<div data-checkin-widget data-checkin-signed="{int(self.signed)}"></div>'
+                                '<form><input name="action" value="daily_checkin">'
+                                '<input name="operation_id" value="op-1"></form>')
+            if path == '/account?view=wallet':
+                return Response(f'<div data-xp-task="online"><e data-xp-counter>{self.online} / 60</e>'
+                                '<e data-xp-earned>5 / 5</e></div>'
+                                f'<div data-xp-task="read"><e data-xp-counter>{self.read} / 10</e>'
+                                '<e data-xp-earned>5 / 5</e></div>')
+            if path == '/?view=list&url=1':
+                links = ''.join(f'<a data-topic-link href="/msg?id={n}">p{n}</a>' for n in range(11, 21))
+                return Response(links)
+            if path.startswith('/?view=list&url='):
+                return Response('')
+            if path.startswith('/msg?id='):
+                ident = path.split('=')[1]
+                return Response('<meta name="csrf-token" content="tok">'
+                                f'<div data-xp-reading="{ident}">body</div>')
+            raise AssertionError('unexpected GET ' + path)
+
+        def post(self, url, files, **kwargs):
+            assert url == daily.SITE + '/actions/community'
+            fields = {k: v[1] for k, v in files.items()}
+            if fields['action'] == 'poll_state':
+                self.polls.append(fields)
+                topic = fields['topic_id']
+                if topic != '0' and topic not in self.credited_topics:
+                    self.credited_topics.add(topic)
+                    self.read = min(10, self.read + 1)
+                self.online = min(60, self.online + 6)
+                return Response(payload={'ok': True})
+            action = fields['action']
+            assert fields['_csrf'] == 'tok'
+            self.actions.append(action)
+            if action == 'daily_visit':
+                return Response(payload={'daily': {'login_xp': 1}, 'checked': False})
+            assert action == 'daily_checkin' and fields['operation_id'] == 'op-1'
+            self.signed = True
+            return Response(payload={'ok': True})
+
+
+    def run(session, argv, interval=0):
+        out = io.StringIO()
+        env = {'OPENORIGIN_COOKIE': 'sid=abc; theme=dark'}
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch.dict(os.environ, env), patch.object(sys, 'argv', ['daily', *argv]), \
+                patch.object(daily, 'build_session', return_value=session), \
+                patch.object(daily, 'sleep', advance), patch.object(daily, 'monotonic', lambda: elapsed), \
+                patch.object(daily, 'POLL_INTERVAL', interval), patch.object(daily, 'POLL_REFRESH', 0), \
+                contextlib.redirect_stdout(out):
+            session.exit_code = daily.main()
+        return out.getvalue()
+
+
+    # 1) full run: check-in + collect tasks
+    s = Session(online=12, read=4)
+    out = run(s, [])
+    assert s.signed and s.actions == ['daily_visit', 'daily_checkin']
+    assert s.online == 60 and s.read == 10, (s.online, s.read)
+    first = s.polls[0]
+    assert first['reset'] == '1' and first['read_reset'] == '1' and first['seq'] == '0'
+    assert any(p['topic_id'] != '0' for p in s.polls)
+    assert len({p['seq'] for p in s.polls}) == len(s.polls)
+    assert '复核完成' in out
+
+    # 2) already complete: no polling
+    s = Session(online=60, read=10)
+    out = run(s, [])
+    assert not s.polls and s.actions == ['daily_visit', 'daily_checkin']
+
+    # 3) check-only: no actions, no polls
+    s = Session(online=20, read=2)
+    out = run(s, ['--check-only'])
+    assert not s.actions and not s.polls and '未签到' in out
+
+    # 4) invalid session
+    s = Session(guest=True)
+    try:
+        run(s, [])
+    except ValueError:
+        assert not s.actions
+    else:
+        raise AssertionError('guest accepted')
+
+    # 5) A rejected daily visit does not prevent an independent check-in.
+    challenge = Response()
+    challenge.status_code = 403
+    challenge.headers = {'cf-mitigated': 'challenge'}
+    s = Session(online=60, read=10)
+    normal_post = s.post
+
+
+    def reject_visit(url, files, **kwargs):
+        if files['action'][1] == 'daily_visit':
+            s.actions.append('daily_visit')
+            rejected = Response()
+            rejected.status_code = 403
+            rejected.headers = {}
+            return rejected
+        return normal_post(url, files, **kwargs)
+
+
+    with patch.object(s, 'post', side_effect=reject_visit):
+        out = run(s, [])
+    assert s.signed and s.actions == ['daily_visit', 'daily_checkin']
+    assert '每日访问未确认' in out and '今日签到：已通过首页核实' in out
+
+    # 6) Read the wallet before writes. Stop at the first access challenge.
+    for rejected_action, expected_actions in (
+        ('daily_visit', ['daily_visit']),
+        ('daily_checkin', ['daily_visit', 'daily_checkin']),
+    ):
+        s = Session(online=12, read=4)
+        normal_post = s.post
+
+        def reject_action(url, files, **kwargs):
+            if files['action'][1] == rejected_action:
+                return challenge
+            return normal_post(url, files, **kwargs)
+
+        with patch.object(s, 'post', side_effect=reject_action) as post:
+            out = run(s, [])
+        assert [call.kwargs['files']['action'][1] for call in post.call_args_list] == expected_actions
+        assert out.index('在线：12/60') < out.index(rejected_action)
+        assert '阅读：4/10' in out and 'Cloudflare' in out
+        assert not s.signed and s.exit_code == 1
+
+    # 7) The current wallet shows seconds in the online progress counter.
+    wallet = Response('<div data-xp-task="online">'
+                      '<e data-xp-counter>0 分 54 秒 / 60 分钟</e><e data-xp-earned>0 / 4 O币</e></div>'
+                      '<div data-xp-task="read">'
+                      '<e data-xp-counter>0 / 10 篇</e><e data-xp-earned>0 / 2 O币</e></div>')
+    s = Session()
+    with patch.object(s, 'get', return_value=wallet):
+        progress = daily.read_progress(s)
+    assert progress['online'] == daily.Progress(0, 60, 0, 4)
+    assert progress['read'] == daily.Progress(0, 10, 0, 2)
+
+    # 8) Resume from the wallet and advance if a previously counted post earns nothing.
+    class ResumeSession(Session):
+        def __init__(self):
+            super().__init__(online=60, read=8)
+            self.signed = True
+            self.events = []
+
+        def get(self, url, **kwargs):
+            path = url.removeprefix(daily.SITE)
+            if path == '/account?view=wallet':
+                self.events.append(('wallet', self.read))
+            elif path.startswith('/msg?id='):
+                self.events.append(('open', path.split('=')[1]))
+            return super().get(url, **kwargs)
+
+        def post(self, url, files, **kwargs):
+            if files['action'][1] == 'poll_state':
+                topic = files['topic_id'][1]
+                self.events.append(('poll', topic))
+                if topic == '11':
+                    return Response(payload={'ok': True})
+            return super().post(url, files, **kwargs)
+
+
+    s = ResumeSession()
+    out = run(s, ['--wait-minutes', '8'], interval=22)
+    assert s.read == 10, s.events[:10]
+    assert s.events[:4] == [('wallet', 8), ('open', '11'), ('poll', '11'), ('wallet', 8)]
+    assert s.events.index(('wallet', 9)) < s.events.index(('open', '13'))
+    assert '复核完成' in out
+
+    # 9) If reading is complete, the online task does not open any articles.
+    s = ResumeSession()
+    s.online = 54
+    s.read = 10
+    out = run(s, [])
+    assert not any(event == 'open' for event, _ in s.events)
+    assert [p['topic_id'] for p in s.polls] == ['0']
+    assert '复核完成' in out
+
+    # 10) A verification challenge stops at the first poll, preserves the wallet
+    # result, and returns a nonzero exit status for the incomplete run.
+    s = Session(online=12, read=4)
+    s.signed = True
+    normal_post = s.post
+
+
+    def reject_poll(url, files, **kwargs):
+        if files['action'][1] == 'poll_state':
+            return challenge
+        return normal_post(url, files, **kwargs)
+
+
+    with patch.object(s, 'post', side_effect=reject_poll) as post:
+        out = run(s, [])
+    assert [call.kwargs['files']['action'][1] for call in post.call_args_list].count('poll_state') == 1
+    assert '在线：12/60' in out and '阅读：4/10' in out
+    assert 'Cloudflare' in out and '未完成' in out and '复核完成' not in out
+    assert s.exit_code == 1
+
+    # 11) solver token header: present only when the env var is set.
+    os.environ['OPENORIGIN_SOLVER_TOKEN'] = 'tok123'
+    try:
+        assert daily.solver_headers() == {'X-Solver-Token': 'tok123'}
+    finally:
+        os.environ.pop('OPENORIGIN_SOLVER_TOKEN', None)
+    assert daily.solver_headers() == {}
+
+    # 12) reading_targets returns immediately when the deadline is already spent.
+    with patch.object(daily, 'monotonic', lambda: 1000):
+        assert list(daily.reading_targets(Session(), deadline=1000)) == []
+
+    print('All scenarios passed')
+    return 0
+
+
+# ===== 内置集成验证（原 _it_cf.py）=====
+def _it_cf():
+    """内置集成验证：Cloudflare challenge -> FlareSolverr -> retry -> cache reuse。"""
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    daily = sys.modules[__name__]
+    HOME = ('<meta name="csrf-token" content="tok">'
+            '<body data-auto-visit="1">'
+            '<div data-checkin-widget data-checkin-signed="1"></div>')
+
+
+    def is_clearance(handler):
+        raw = handler.headers.get('Cookie', '')
+        return 'cf_clearance=tok-123' in raw
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _challenge(self):
+            self.send_response(403)
+            self.send_header('cf-mitigated', 'challenge')
+            self.send_header('cf-ray', 'test-ray-123')
+            self.send_header('Content-Type', 'text/html')
+            body = b'<html><title>Just a moment...</title><body>challenge-platform</body></html>'
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == '/flaresolverr/v1':
+                return self.do_POST()
+            if not is_clearance(self):
+                return self._challenge()
+            body = HOME.encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', 0))
+            raw = self.rfile.read(length)
+            if urlsplit(self.path).path == '/flaresolverr/v1':
+                payload = {
+                    'status': 'ok',
+                    'solution': {
+                        'cookies': [{'name': 'cf_clearance', 'value': 'tok-123',
+                                     'domain': '127.0.0.1', 'path': '/'}],
+                        'userAgent': 'FakeSolverUA/1.0',
+                    },
+                }
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self._challenge()
+
+
+    def main():
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{port}'
+        cache = os.path.join(tempfile.gettempdir(), 'it_cf_cache.json')
+        if os.path.exists(cache):
+            os.remove(cache)
+        os.environ['OPENORIGIN_CACHE'] = cache
+        os.environ['OPENORIGIN_FLARESOLVERR'] = base + '/flaresolverr'
+        daily.SITE = base
+        try:
+            session = daily.build_session()
+            daily.apply_cookies(session, daily.parse_cookie('sid=abc'))
+            # 第一次请求会命中 403 cf-mitigated；应自动走 FlareSolverr 取 cf_clearance 后重试成功。
+            page = daily.homepage(session)
+            assert page.csrf == 'tok' and page.widget and page.signed, 'homepage 解析失败'
+            assert os.path.exists(cache), '未写入 CFD 缓存'
+            saved = json.load(open(cache, encoding='utf-8'))
+            assert saved.get('cf_clearance') == 'tok-123', saved
+            # 缓存命中后第二次会话应直接带 cf_clearance，不再触发验证。
+            session2 = daily.build_session()
+            page2 = daily.homepage(session2)
+            assert page2.signed, '缓存复用失败'
+            print('INTEGRATION OK: challenge -> flaresolverr -> retry -> 200, cache reused')
+        finally:
+            server.shutdown()
+            if os.path.exists(cache):
+                os.remove(cache)
+
+
+    if __name__ == '__main__':
+        main()
+    return 0
+
+
+# ===== 内置集成验证（原 _it_paste.py）=====
+def _it_paste():
+    """内置集成验证：直接把 cf_clearance 放进 OPENORIGIN_COOKIE。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    daily = sys.modules[__name__]
+    HOME = ('<meta name="csrf-token" content="tok"><body data-auto-visit="1">'
+            '<div data-checkin-widget data-checkin-signed="1"></div>')
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            if 'cf_clearance=tok-123' in self.headers.get('Cookie', ''):
+                b = HOME.encode(); self.send_response(200)
+                self.send_header('Content-Type', 'text/html'); self.send_header('Content-Length', str(len(b)))
+                self.end_headers(); self.wfile.write(b)
+            else:
+                b = b'<title>Just a moment...</title>'; self.send_response(403)
+                self.send_header('cf-mitigated', 'challenge'); self.send_header('Content-Length', str(len(b)))
+                self.end_headers(); self.wfile.write(b)
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), H); port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    daily.SITE = f'http://127.0.0.1:{port}'
+    os.environ.pop('OPENORIGIN_FLARESOLVERR', None)
+    os.environ['OPENORIGIN_CACHE'] = os.path.join(os.environ.get('TEMP', '.'), 'nonexist_cf.json')
+    try:
+        if os.path.exists(os.environ['OPENORIGIN_CACHE']): os.remove(os.environ['OPENORIGIN_CACHE'])
+        s = daily.build_session()
+        daily.apply_cookies(s, daily.parse_cookie('sid=abc; cf_clearance=tok-123'))
+        page = daily.homepage(s)
+        assert page.signed and page.csrf == 'tok'
+        print('PASTE OK: cf_clearance from OPENORIGIN_COOKIE accepted, no solver needed')
+    finally:
+        srv.shutdown()
+        if os.path.exists(os.environ['OPENORIGIN_CACHE']): os.remove(os.environ['OPENORIGIN_CACHE'])
+    return 0
+
+
+# ===== 内置 flaresolverr-mini 求解器（原 fs_mini.py）=====
+# 启动：python3 O站每日任务.py --solver（systemd ExecStart 指向这一条）
+_FS_MINI_B64 = """
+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
+"""
+
+
+def _solver_main():
+    """原 fs_mini.py：常驻 Chromium 的 flaresolverr HTTP 服务。"""
+    import base64 as _b64
+    import zlib as _zlib
+    _src = _zlib.decompress(_b64.b64decode(_FS_MINI_B64)).decode("utf-8")
+    _ns = {"__name__": "__main__", "__file__": os.path.abspath(__file__)}
+    exec(compile(_src, "fs_mini.py", "exec"), _ns)
 
 
 if __name__ == '__main__':
