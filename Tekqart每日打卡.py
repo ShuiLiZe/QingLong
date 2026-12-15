@@ -412,17 +412,23 @@ def read_credit_stats(session):
 def format_checkin_detail(stats):
     if not stats:
         return ''
-    bits = []
+    summary = []
     if stats.get('最近奖励') is not None:
-        bits.append('本次获得：' + stats['最近奖励'])
+        summary.append('本次获得：' + stats['最近奖励'])
     if stats.get('经验值') is not None:
-        bits.append('当前经验：' + stats['经验值'] + ' 点')
+        summary.append('当前经验：' + stats['经验值'] + ' 点')
     if stats.get('积分') is not None:
-        bits.append('总积分：' + stats['积分'])
+        summary.append('总积分：' + stats['积分'])
+    history = []
     for label in ('最近打卡', '本月打卡', '连续打卡', '累计打卡', '累计奖励', '当前打卡等级'):
         if stats.get(label):
-            bits.append(label + '：' + stats[label])
-    return '；'.join(bits)
+            history.append(label + '：' + stats[label])
+    blocks = []
+    if summary:
+        blocks.append('\n'.join(summary))
+    if history:
+        blocks.append('\n'.join(history))
+    return '\n\n'.join(blocks)
 
 
 def with_checkin_detail(base, session, html):
@@ -643,6 +649,9 @@ def _self_test_tekqart():
     code, out = run(s)
     assert code == 0 and '打卡成功' in out and s.sign_calls == 1 and s.label == '今日已打卡'
     assert '本次获得：13经验值' in out and '当前经验：2364 点' in out and '总积分：2634' in out
+    lines = out.splitlines()
+    assert '本次获得：13经验值' in lines and '当前经验：2364 点' in lines and '总积分：2634' in lines
+    assert '；' not in out.split('\n', 1)[1]
 
     # 4) already signed: no submit
     s = Session(label='今日已打卡')
