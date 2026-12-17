@@ -358,6 +358,7 @@ class SitePage(HTMLParser):
         self.stack = []
         self.tasks = {}
         self.posts = []
+        self.restricted = set()
         self.reading_id = ''
         self.heartbeat = ''
         self.feed(markup)
@@ -378,6 +379,10 @@ class SitePage(HTMLParser):
             path = path.removeprefix(SITE) if path.startswith(SITE + '/') else path
             if re.fullmatch(r'/msg\?id=[1-9][0-9]*', path):
                 self.posts.append(path)
+        if 'data-restricted-topic' in a:
+            ident = a.get('data-topic-id') or ''
+            if re.fullmatch(r'[1-9][0-9]*', ident):
+                self.restricted.add('/msg?id=' + ident)
         if 'data-xp-reading' in a:
             self.reading_id = a.get('data-xp-reading') or ''
         if 'data-heartbeat' in a:
@@ -434,6 +439,10 @@ class CloudflareChallenge(AccessChallenge):
         super().__init__(f'{stage} 返回 HTTP {status}。Cloudflare 返回了访问验证页{extra}。{hint}')
 
 
+class TopicRestricted(ValueError):
+    """帖子存在，但当前账号等级不足，站点返回 403 锁定页。"""
+
+
 def _header(response, name):
     try:
         for key, value in response.headers.items():
@@ -447,6 +456,7 @@ def _header(response, name):
 def check_access(response, stage):
     status = response.status_code
     mitigated = str(_header(response, 'cf-mitigated')).lower() == 'challenge'
+    body = ''
     interstitial = False
     if not mitigated and status in (403, 503):
         try:
@@ -457,6 +467,9 @@ def check_access(response, stage):
     if mitigated or interstitial:
         raise CloudflareChallenge(stage, status, _header(response, 'cf-ray'))
     if status == 403:
+        # 等级受限帖由站点返回 403 + 锁定页（无 cf-mitigated），不是 Cloudflare 拦截。
+        if 'data-restricted-topic' in body or '用户等级未达标' in body:
+            raise TopicRestricted(f'{stage} 返回 HTTP 403：帖子等级受限，当前账号等级不足。')
         reason = '站点拒绝了本次请求，具体原因待确认。'
     elif status == 401:
         reason = '站点要求身份验证，请核对 OPENORIGIN_COOKIE 的登录状态。'
@@ -597,7 +610,14 @@ def reading_targets(session, deadline=None):
         for path in fresh:
             if deadline is not None and monotonic() >= deadline:
                 return
-            page = read_page(session, path)
+            if path in listing.restricted:
+                print(f'跳过等级受限帖：{path}（列表标记）', flush=True)
+                continue
+            try:
+                page = read_page(session, path)
+            except TopicRestricted:
+                print(f'跳过等级受限帖：{path}（HTTP 403 锁定页）', flush=True)
+                continue
             if not page.csrf:
                 raise ValueError('帖子页面缺少会话标记，请检查登录状态。')
             if page.reading_id:
@@ -1195,6 +1215,127 @@ def _self_test_openorigin():
     # 12) reading_targets returns immediately when the deadline is already spent.
     with patch.object(daily, 'monotonic', lambda: 1000):
         assert list(daily.reading_targets(Session(), deadline=1000)) == []
+
+    # 13) A topic flagged as restricted in the listing is never opened; reading moves on.
+    class RestrictedListingSession(Session):
+        def __init__(self, restricted=('11',)):
+            super().__init__(online=60, read=8)
+            self.restricted = {str(n) for n in restricted}
+            self.opened = []
+
+        def get(self, url, **kwargs):
+            path = url.removeprefix(daily.SITE)
+            if path.startswith('/?view=list&url='):
+                if path.endswith('=1'):
+                    links = ''.join(
+                        ('<article data-topic-id="%s" data-restricted-topic>' % n if str(n) in self.restricted else '<article>')
+                        + '<a data-topic-link href="/msg?id=%s">p%s</a></article>' % (n, n)
+                        for n in range(11, 21))
+                    return Response(links)
+                return Response('')
+            if path.startswith('/msg?id='):
+                self.opened.append(path.split('=')[1])
+            return super().get(url, **kwargs)
+
+
+    s = RestrictedListingSession()
+    out = run(s, [])
+    assert s.read == 10 and s.online == 60 and not s.exit_code
+    assert s.opened == ['12', '13'], s.opened
+    assert '跳过等级受限帖：/msg?id=11（列表标记）' in out
+    assert '计时中止' not in out and '复核完成' in out
+
+    # 14) A 403 lock page for a topic that was not marked in the listing is skipped too.
+    def locked_topic():
+        page = Response('<html><body><section class="o-locked-content" data-restricted-topic>'
+                        '<h2>用户等级未达标，无法查看</h2>'
+                        '<p>此帖子需要 <strong>Lv2 及以上</strong>。你当前为 Lv1。</p>'
+                        '</section></body></html>')
+        page.status_code = 403
+        page.headers = {'server-timing': 'cfOrigin;dur=205'}
+        return page
+
+
+    class LockedTopicSession(Session):
+        def __init__(self):
+            super().__init__(online=60, read=8)
+            self.opened = []
+
+        def get(self, url, **kwargs):
+            path = url.removeprefix(daily.SITE)
+            if path.startswith('/msg?id='):
+                self.opened.append(path.split('=')[1])
+                if path == '/msg?id=11':
+                    return locked_topic()
+            return super().get(url, **kwargs)
+
+
+    s = LockedTopicSession()
+    out = run(s, [])
+    assert s.read == 10 and s.online == 60 and not s.exit_code
+    assert s.opened == ['11', '12', '13'], s.opened
+    assert '跳过等级受限帖：/msg?id=11（HTTP 403 锁定页）' in out
+    assert '计时中止' not in out and '复核完成' in out
+
+    # 15) A plain origin 403 without lock-page markers is still fatal.
+    class ForbiddenSession(Session):
+        def __init__(self):
+            super().__init__(online=60, read=8)
+            self.opened = []
+
+        def get(self, url, **kwargs):
+            path = url.removeprefix(daily.SITE)
+            if path.startswith('/msg?id='):
+                self.opened.append(path.split('=')[1])
+                if path == '/msg?id=11':
+                    page = Response('<html><body><h1>Forbidden</h1></body></html>')
+                    page.status_code = 403
+                    page.headers = {}
+                    return page
+            return super().get(url, **kwargs)
+
+
+    s = ForbiddenSession()
+    out = run(s, [])
+    assert s.exit_code == 1 and s.read == 8
+    assert s.opened == ['11'], s.opened
+    assert '计时中止' in out and 'HTTP 403' in out
+    assert '跳过等级受限帖' not in out and '复核完成' not in out
+
+    # 16) A listing page containing only restricted topics does not stop pagination.
+    class SparseListingSession(Session):
+        def __init__(self):
+            super().__init__(online=60, read=8)
+            self.opened = []
+            self.pages = []
+
+        def get(self, url, **kwargs):
+            path = url.removeprefix(daily.SITE)
+            if path.startswith('/?view=list&url='):
+                number = path.split('=')[-1]
+                self.pages.append(number)
+                if number == '1':
+                    return Response('<article data-topic-id="11" data-restricted-topic>'
+                                    '<a data-topic-link href="/msg?id=11">p11</a></article>'
+                                    '<article data-topic-id="12" data-restricted-topic>'
+                                    '<a data-topic-link href="/msg?id=12">p12</a></article>')
+                if number == '2':
+                    return Response(''.join(f'<a data-topic-link href="/msg?id={n}">p{n}</a>'
+                                            for n in range(13, 16)))
+                return Response('')
+            if path.startswith('/msg?id='):
+                self.opened.append(path.split('=')[1])
+            return super().get(url, **kwargs)
+
+
+    s = SparseListingSession()
+    out = run(s, [])
+    assert s.read == 10 and s.online == 60 and not s.exit_code
+    assert s.pages[:2] == ['1', '2'], s.pages
+    assert s.opened == ['13', '14'], s.opened
+    assert '跳过等级受限帖：/msg?id=11（列表标记）' in out
+    assert '跳过等级受限帖：/msg?id=12（列表标记）' in out
+    assert '复核完成' in out
 
     print('All scenarios passed')
     return 0

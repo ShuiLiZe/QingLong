@@ -126,6 +126,8 @@ curl -s http://127.0.0.1:8191/            # {"status":"ok","message":"flaresolve
 
 主脚本运行前取 `openorigin_daily.lock` 文件锁（`OPENORIGIN_LOCK` 可改路径），另一个实例在跑时直接跳过；deadline 会传进候选贴枚举（不会超时后还翻页）；在线任务每 30 秒打一行 `在线挂机：已 30 秒（00:30），在线 12/60 分钟，阅读 3/10 篇`；结尾打印一行 `运行摘要：在线=60/60 阅读=10/10 耗时=…s 结果=达标`。
 
+等级受限帖（列表页带 `data-restricted-topic` 标记，或帖子页返回站点原生 `HTTP 403` 锁定页「用户等级未达标，无法查看」）会自动跳过并打印 `跳过等级受限帖：…`，不占用阅读进度，也不会中止在线/阅读计时；其余 403（非 Cloudflare 验证、非锁定页）仍按致命错误处理。
+
 日志在青龙 UI 的「日志」页看，文件在 `/ql/data/log/YG224586_QingLong_O站每日任务/<日期时间>.log`。
 
 回归测试（已并入主脚本）：`python3 O站每日任务.py --self-test`（原 test_openorigin.py，业务逻辑），
