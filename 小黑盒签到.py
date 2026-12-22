@@ -5,11 +5,11 @@
 
 new Env('小黑盒签到');
 
-从服务器 /opt/heybox-daily（Cansiny0320/heybox-daily，MIT）的 TypeScript 版移植。
-只做「每日签到」本身：签到前后各读一次任务列表，用经验 / H 币余额核对奖励是否
-真的到账（原版签到后只认 `signed_date`，被风控时「签到成功」但经验、H 币一分
-不加，日志仍写「签到完成」）。默认不代做三个分享任务；要完整复刻原版可加
-`--with-share`。
+从服务器 /opt/heybox-daily（Cansiny0320/heybox-daily，MIT）的 TypeScript 版移植，
+复刻原版 runDaily 的每日任务：每日签到 + 三个分享任务（分享任意帖子 / 分享游戏
+详情 / 分享游戏评价）默认全部执行（已完成的自动跳过）。签到前后各读一次任务列表，
+用经验 / H 币余额核对奖励是否真的到账（原版签到后只认 `signed_date`，被风控时
+「签到成功」但经验、H 币一分不加，日志仍写「签到完成」）。
 
 环境变量:
   HEYBOX_CONFIG       整份配置 JSON（/opt/heybox-daily/private/config.json
@@ -23,7 +23,6 @@ new Env('小黑盒签到');
   python3 小黑盒签到.py --check        # 只读查看签到状态 / 经验 / H 币
   python3 小黑盒签到.py --diagnose     # 只读诊断：签到状态、奖励字段、H 币流水
   python3 小黑盒签到.py --self-test    # 离线回归测试（不联网）
-  python3 小黑盒签到.py --with-share   # 签到后再做原版三个分享任务
   python3 小黑盒签到.py --status-json  # 只读输出 CK 状态 JSON（ZeLink 状态页用）
 """
 
@@ -434,7 +433,7 @@ def _int_or_none(value):
 
 def task_snapshot(result: dict, account: str) -> dict:
     """等价 tasks.ts snapshot()：读 每日任务 列表 + 经验/H 币。
-    比原版宽容：分享任务缺失不阻塞纯签到（原版要求三个都在）。"""
+    比原版宽容：分享任务缺失不阻塞。"""
     user = (result or {}).get("user") or {}
     if str(user.get("userid")) != str(account):
         raise HeyboxError("任务列表账号不匹配或登录已过期")
@@ -531,7 +530,7 @@ def read_sign_history(client: HeyboxClient, time_ms: int | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 可选：原版的三个分享任务（--with-share）
+# 原版每日任务：三个分享任务（默认执行）
 # ---------------------------------------------------------------------------
 
 PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
@@ -624,7 +623,7 @@ def _sleep(ms: int):
 
 
 def do_share(client: HeyboxClient, snapshot: dict, account: str, log=print) -> bool:
-    """原版三个分享任务（仅在 --with-share 时调用）。返回是否全部完成。"""
+    """原版三个分享任务（每日任务默认执行）。返回是否全部完成。"""
     for share_id in SHARE_IDS:
         task = next((t for t in snapshot["tasks"] if t["id"] == share_id), None)
         if task and task.get("state") == "finish":
@@ -755,7 +754,7 @@ def wait_reward(client: HeyboxClient, account: str, before: dict, expected_exp, 
 
 
 def run_account(config: dict, check_only: bool = False, diagnose: bool = False,
-                with_share: bool = False, reward_wait: int = 30, log=print) -> int:
+                reward_wait: int = 30, log=print) -> int:
     client = HeyboxClient(config)
     account = str(config["session"]["heybox_id"])
     label = _account_label(config)
@@ -778,8 +777,10 @@ def run_account(config: dict, check_only: bool = False, diagnose: bool = False,
     if is_signed:
         hist = read_sign_history(client)
         entries = hist.get("entries") or []
-        log("  今日已签到，无需重复签到，跳过")
+        log("  今日已签到，跳过签到")
         log(f"  H币签到入账：{format_entries(entries)}")
+        if not do_share(client, task_snapshot(client.tasks(), account), account, log):
+            return 1
         return 0
 
     log("  今日未签到，提交签到…")
@@ -814,10 +815,8 @@ def run_account(config: dict, check_only: bool = False, diagnose: bool = False,
         log("  奖励核验通过：签到经验、H 币已到账")
         hist = read_sign_history(client)
         log(f"  H币签到入账：{format_entries(hist.get('entries'))}")
-    if with_share and credited:
-        ok = do_share(client, task_snapshot(client.tasks(), account), account, log)
-        if not ok:
-            return 1
+    if not do_share(client, task_snapshot(client.tasks(), account), account, log):
+        return 1
     return 0 if credited else 2
 
 
@@ -892,7 +891,6 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="小黑盒每日签到（青龙单文件版）")
     parser.add_argument("--check", action="store_true", help="只读查看签到状态，不提交")
     parser.add_argument("--diagnose", action="store_true", help="只读诊断：签到状态、奖励字段、H 币流水")
-    parser.add_argument("--with-share", action="store_true", help="签到后再做原版三个分享任务")
     parser.add_argument("--status-json", action="store_true", help="只读输出账号 CK 状态 JSON（供 ZeLink 状态页用）")
     parser.add_argument("--reward-wait", type=int, default=int(os.environ.get("HEYBOX_REWARD_WAIT", "30")),
                         help="签到后等待奖励入账的秒数（默认 30）")
@@ -921,7 +919,7 @@ def main(argv=None) -> int:
     for config in configs:
         try:
             code = run_account(config, check_only=args.check, diagnose=args.diagnose,
-                               with_share=args.with_share, reward_wait=args.reward_wait)
+                               reward_wait=args.reward_wait)
             ok += 1 if code == 0 else 0
             lines.append(f"{_account_label(config)}：{'成功' if code == 0 else ('未到账' if code == 2 else '失败')}")
         except Exception as exc:
