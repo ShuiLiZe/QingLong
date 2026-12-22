@@ -24,6 +24,7 @@ new Env('小黑盒签到');
   python3 小黑盒签到.py --diagnose     # 只读诊断：签到状态、奖励字段、H 币流水
   python3 小黑盒签到.py --self-test    # 离线回归测试（不联网）
   python3 小黑盒签到.py --with-share   # 签到后再做原版三个分享任务
+  python3 小黑盒签到.py --status-json  # 只读输出 CK 状态 JSON（ZeLink 状态页用）
 """
 
 from __future__ import annotations
@@ -627,7 +628,7 @@ def do_share(client: HeyboxClient, snapshot: dict, account: str, log=print) -> b
     for share_id in SHARE_IDS:
         task = next((t for t in snapshot["tasks"] if t["id"] == share_id), None)
         if task and task.get("state") == "finish":
-            log(f"{SHARE_NAMES[share_id]}已完成，跳过")
+            log(f"  分享任务·{SHARE_NAMES[share_id]}：已完成，跳过")
             continue
         addition = select_share(client, share_id)
         session_id = str(uuid.uuid4())
@@ -643,9 +644,9 @@ def do_share(client: HeyboxClient, snapshot: dict, account: str, log=print) -> b
                 settled = True
                 break
         if not settled:
-            log(f"{SHARE_NAMES[share_id]}上报后未结算，请稍后重新检查")
+            log(f"  分享任务·{SHARE_NAMES[share_id]}：上报后未结算，请稍后重新检查")
             return False
-        log(f"{SHARE_NAMES[share_id]}完成")
+        log(f"  分享任务·{SHARE_NAMES[share_id]}：完成")
     return True
 
 
@@ -693,7 +694,46 @@ def _account_label(config: dict) -> str:
 def describe_state(state: dict | None) -> str:
     if not state:
         return "无返回"
-    return f"state={state.get('state')} signed_date={state.get('signed_date')} reward={json.dumps(sign_reward(state), ensure_ascii=False)}"
+    reward = sign_reward(state) or {}
+    bits = [f"state={state.get('state')}", f"signed_date={state.get('signed_date')}"]
+    if reward:
+        bits.append(f"签到奖励：{format_reward(reward)}")
+    return "，".join(bits)
+
+
+def format_reward(reward: dict | None) -> str:
+    """把签到奖励字段排成人看得懂的一句话。"""
+    if not reward:
+        return "无"
+    bits = []
+    exp = _int_or_none(reward.get("sign_in_exp"))
+    coin = _int_or_none(reward.get("sign_in_coin"))
+    streak = _int_or_none(reward.get("sign_in_streak"))
+    if exp is not None:
+        bits.append(f"经验 +{exp}")
+    if coin is not None:
+        bits.append(f"H币 +{coin}")
+    if streak is not None:
+        bits.append(f"连续签到 {streak} 天")
+    return "，".join(bits) or "无"
+
+
+def format_entries(entries: list | None) -> str:
+    """把 H 币流水条目排成一行，不要把 Python dict 原样丢进日志。"""
+    if not entries:
+        return "无"
+    parts = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        timestamp = entry.get("timestamp") or "时间未知"
+        value = entry.get("value", "?")
+        parts.append(f"{timestamp} 签到 +{value} H币")
+    return "；".join(parts) if parts else "无"
+
+
+def format_delta(value) -> str:
+    return f"+{value}" if value is not None else "无法确认"
 
 
 def wait_reward(client: HeyboxClient, account: str, before: dict, expected_exp, expected_coin,
@@ -722,23 +762,30 @@ def run_account(config: dict, check_only: bool = False, diagnose: bool = False,
     before = task_snapshot(client.tasks(), account)
     state = client.sign_state()
     is_signed = signed_today(state)
-    log(f"【{label}】经验 {before['exp']}，H币 {before['coin']}，等级 {before.get('level')}，签到状态：{'今天已签到' if is_signed else '今天未签到'}")
+    reward = sign_reward(state) or {}
+    log(f"【小黑盒签到】{label}")
+    log(f"  等级 {before.get('level')}｜经验 {before['exp']}｜H币 {before['coin']}")
+    log(f"  签到状态：{'今日已签到' if is_signed else '今日未签到'}")
+    if reward:
+        log(f"  签到奖励：{format_reward(reward)}")
     if diagnose:
         log(f"  签到状态详情：{describe_state(state)}")
         hist = read_sign_history(client)
-        log(f"  H币流水：status={hist.get('status')} date={hist.get('date')} scanned={hist.get('scanned')} 今日签到入账={hist.get('entries')}")
+        log(f"  H币流水：status={hist.get('status')}，date={hist.get('date')}，scanned={hist.get('scanned')}")
+        log(f"  今日签到入账：{format_entries(hist.get('entries'))}")
     if check_only or diagnose:
         return 0 if is_signed else 1
     if is_signed:
         hist = read_sign_history(client)
         entries = hist.get("entries") or []
-        log(f"今天已签到，跳过（H币签到入账记录：{entries if entries else '无'}）")
+        log("  今日已签到，无需重复签到，跳过")
+        log(f"  H币签到入账：{format_entries(entries)}")
         return 0
 
-    log("今天未签到，提交签到…")
+    log("  今日未签到，提交签到…")
     before_state = state
     resp = client.sign()
-    log(f"签到接口返回：{describe_state(resp)}")
+    log(f"  签到接口返回：{describe_state(resp)}")
     verified = False
     latest = resp
     for delay in DELAYS:
@@ -748,30 +795,82 @@ def run_account(config: dict, check_only: bool = False, diagnose: bool = False,
             verified = True
             break
     if not verified:
-        log("签到未确认到账，任务已停止")
+        log("  签到未确认到账，任务已停止")
         return 1
-    log("签到成功（signed_date 已更新）")
+    log("  签到确认成功（signed_date 已更新）")
 
-    reward = sign_reward(latest) or sign_reward(resp) or sign_reward(before_state)
+    reward = sign_reward(latest) or sign_reward(resp) or sign_reward(before_state) or reward
     expected_exp = _int_or_none(reward.get("sign_in_exp"))
     expected_coin = _int_or_none(reward.get("sign_in_coin"))
     after, exp_delta, coin_delta = wait_reward(client, account, before, expected_exp, expected_coin, reward_wait, log)
-    log(f"签到后：经验 {before['exp']}→{after['exp']}（+{exp_delta if exp_delta is not None else '?'}），"
-        f"H币 {before['coin']}→{after['coin']}（+{coin_delta}）；接口提示应得 经验+{expected_exp} / H币+{expected_coin}")
+    log(f"  奖励核验：经验 {before['exp']}→{after['exp']}（{format_delta(exp_delta)}）｜H币 {before['coin']}→{after['coin']}（{format_delta(coin_delta)}）")
+    log(f"  接口应得：经验 +{expected_exp if expected_exp is not None else '?'}｜H币 +{expected_coin if expected_coin is not None else '?'}")
     credited = (expected_exp is None or (exp_delta is not None and exp_delta >= expected_exp)) and (
         expected_coin is None or coin_delta >= expected_coin)
     if not credited:
-        log("⚠️ 签到状态成功但奖励未到账：疑似账号被小黑盒风控（见 heybox-daily issue #6）。"
-            "本脚本不重复提交，请稍后用手动签到/换网络复核。")
+        log("  警告：签到状态成功但奖励未到账，疑似账号被小黑盒风控。")
+        log("  本脚本不重复提交，请稍后用手动签到或换网络复核。")
     else:
-        log("奖励核验通过：签到经验、H 币已到账")
+        log("  奖励核验通过：签到经验、H 币已到账")
         hist = read_sign_history(client)
-        log(f"H币流水：今日签到入账={hist.get('entries')}")
+        log(f"  H币签到入账：{format_entries(hist.get('entries'))}")
     if with_share and credited:
         ok = do_share(client, task_snapshot(client.tasks(), account), account, log)
         if not ok:
             return 1
     return 0 if credited else 2
+
+
+def account_status(config: dict) -> dict:
+    """只读检测一个账号的 CK 状态，供 --status-json / ZeLink 状态页使用。"""
+    account = str(config["session"]["heybox_id"])
+    label = _account_label(config)
+    try:
+        client = HeyboxClient(config)
+        before = task_snapshot(client.tasks(), account)
+        state = client.sign_state()
+        reward = sign_reward(state) or {}
+        hist = read_sign_history(client)
+        entries = hist.get("entries") or []
+        last = entries[-1] if entries and isinstance(entries[-1], dict) else {}
+        return {
+            "label": label,
+            "heybox_id": account,
+            "state": "valid",
+            "message": "签到状态正常",
+            "level": before.get("level"),
+            "exp": before.get("exp"),
+            "coin": before.get("coin"),
+            "signed_today": signed_today(state),
+            "sign_in_exp": _int_or_none(reward.get("sign_in_exp")),
+            "sign_in_coin": _int_or_none(reward.get("sign_in_coin")),
+            "sign_in_streak": _int_or_none(reward.get("sign_in_streak")),
+            "last_sign_at": last.get("timestamp"),
+            "last_sign_value": last.get("value"),
+        }
+    except Exception as exc:
+        text = str(exc)
+        expired = any(word in text for word in ("登录已过期", "设备令牌", "登录已失效", "登录失效"))
+        return {"label": label, "heybox_id": account,
+                "state": "expired" if expired else "error", "message": text}
+
+
+def build_status_report(configs: list[dict]) -> dict:
+    accounts = [account_status(config) for config in configs]
+    if accounts and all(item["state"] == "valid" for item in accounts):
+        overall = "valid"
+    elif any(item["state"] == "expired" for item in accounts):
+        overall = "expired"
+    elif any(item["state"] == "error" for item in accounts):
+        overall = "error"
+    else:
+        overall = "unknown"
+    return {
+        "checked_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "ok": overall == "valid",
+        "state": overall,
+        "accounts": accounts,
+    }
 
 
 def _notify(title: str, text: str):
@@ -794,6 +893,7 @@ def main(argv=None) -> int:
     parser.add_argument("--check", action="store_true", help="只读查看签到状态，不提交")
     parser.add_argument("--diagnose", action="store_true", help="只读诊断：签到状态、奖励字段、H 币流水")
     parser.add_argument("--with-share", action="store_true", help="签到后再做原版三个分享任务")
+    parser.add_argument("--status-json", action="store_true", help="只读输出账号 CK 状态 JSON（供 ZeLink 状态页用）")
     parser.add_argument("--reward-wait", type=int, default=int(os.environ.get("HEYBOX_REWARD_WAIT", "30")),
                         help="签到后等待奖励入账的秒数（默认 30）")
     parser.add_argument("--config", help="配置文件路径（也可用 HEYBOX_CONFIG）")
@@ -806,8 +906,16 @@ def main(argv=None) -> int:
     try:
         configs = load_configs(args.config)
     except Exception as exc:
+        if args.status_json:
+            print(json.dumps({"checked_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                              "ok": False, "state": "error", "accounts": [], "message": str(exc)},
+                             ensure_ascii=False, separators=(",", ":")))
+            return 1
         print(f"读取配置失败：{exc}")
         return 1
+    if args.status_json:
+        print(json.dumps(build_status_report(configs), ensure_ascii=False, separators=(",", ":")))
+        return 0
     ok = 0
     lines = []
     for config in configs:
@@ -897,6 +1005,13 @@ def _self_test_main() -> int:
             got = read_sign_history(C(), ms)
             self.assertEqual(got["status"], "ok")
             self.assertEqual(got["entries"][0]["value"], 110)
+
+        def test_format_entries(self):
+            self.assertEqual(format_entries([{"timestamp": "2026-12-21 09:15", "value": "110"}]),
+                             "2026-12-21 09:15 签到 +110 H币")
+            self.assertEqual(format_entries([]), "无")
+            self.assertEqual(format_reward({"sign_in_exp": 100, "sign_in_coin": 110, "sign_in_streak": 586}),
+                             "经验 +100，H币 +110，连续签到 586 天")
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
