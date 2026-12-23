@@ -232,6 +232,7 @@ python3 QQ音乐签到.py --only daily_task_claim,app_task_claim --check --no-pu
 
 - 配置：环境变量 `HEYBOX_CONFIG_FILE=/ql/data/scripts/data/heybox_config.json`（内容同 `/opt/heybox-daily/private/config.json`，含登录态，权限 600，勿外传）；也可用 `HEYBOX_CONFIG` 传整份 JSON 或其文件路径。`HEYBOX_REWARD_WAIT` 可改签到后等奖励入账的秒数（默认 30）。
 - 定时：`15 9 * * *`（青龙 Crontab id 46，命令 `task 小黑盒签到.py`）。原 root crontab 的 `/opt/heybox-daily` 行已删除（原版已清理）。
-- 验证：`python3 小黑盒签到.py --check` 只读；`--diagnose` 看签到状态、奖励字段和 H 币流水；`--status-json` 输出给 ZeLink 状态页用的机读 JSON；`--self-test` 跑 10 条离线回归。
+- 验证：`python3 小黑盒签到.py --check` 只读；`--diagnose` 看签到状态、奖励字段和 H 币流水；`--status-json` 输出给 ZeLink 状态页用的机读 JSON；`--self-test` 跑 12 条离线回归。
 - 登录过期：打开 https://zelink.shuilize.cv/heybox-ck（导航页「小黑盒签到」）→「重新登录」→ 按提示输入手机号+短信验证码；成功会自动备份旧配置并同步到 `/opt/qinglong/data/scripts/data/heybox_config.json`，再跑 `--check`。旧的 `heybox-login` 与 `/opt/heybox-daily` 已清理。
 - 修复说明：原版只认 `signed_date`，被风控时签到成功但经验、H 币 0 到账仍写「签到完成」。本脚本签到后按 `sign_in_exp` / `sign_in_coin` 核对 `level_info` 经验、H 币余额差（含跨级换算）；30 秒内未到账返回码 2 并提示疑似小黑盒风控（heybox-daily issue #6），不会重复提交。
+- 2026-12-23 修复分享上报加密：`cryptography` 的 `CipherContext` 只有 `finalize()`（原移植误写成 Node 风格的 `final()`），且不会自动补位；现按原版 Node `aes-128-cbc` 的默认行为显式做 PKCS#7 填充，离线回归覆盖解密回读。

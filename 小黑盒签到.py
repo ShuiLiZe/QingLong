@@ -544,6 +544,12 @@ def android_base64(data: bytes) -> str:
     return "\n".join(raw[i:i + 76] for i in range(0, len(raw), 76)) + "\n"
 
 
+def _pkcs7_pad(data: bytes, block_size: int = 16) -> bytes:
+    """按 PKCS#7 补满整块，对应 Node createCipheriv 默认开启的自动填充。"""
+    pad_len = block_size - len(data) % block_size
+    return data + bytes([pad_len]) * pad_len
+
+
 def encrypt_report(events: list, time_value: str | None = None) -> tuple:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import padding
@@ -554,7 +560,9 @@ def encrypt_report(events: list, time_value: str | None = None) -> tuple:
     aes_key = os.urandom(8).hex()
     cipher = Cipher(algorithms.AES(aes_key.encode()), modes.CBC(b"abcdefghijklmnop")).encryptor()
     payload = gzip.compress(json.dumps({"events": events}, ensure_ascii=False, separators=(",", ":")).encode())
-    data = android_base64(cipher.update(payload) + cipher.final())
+    # cryptography 的结束方法是 finalize()；它不会替调用方补位，必须自己按 PKCS#7 填充。
+    padded = _pkcs7_pad(payload, algorithms.AES.block_size // 8)
+    data = android_base64(cipher.update(padded) + cipher.finalize())
     public_key = serialization.load_pem_public_key(PUBLIC_KEY.encode())
     key = android_base64(public_key.encrypt(aes_key.encode(), padding.PKCS1v15()))
     sid = hashlib.md5((key + time_value).encode()).hexdigest() + hashlib.md5(data.encode()).hexdigest()
@@ -992,6 +1000,36 @@ def _self_test_main() -> int:
             self.assertEqual(ev["addition"]["plat"], "WechatSession")
             self.assertEqual(ev["addition"]["h_session_id"], "sid")
             self.assertNotIn("plat", share_event("show", {"src": "link", "link_id": "1", "h_src": "x"}, "sid")["addition"])
+
+        def test_pkcs7_pad(self):
+            self.assertEqual(_pkcs7_pad(b""), bytes([16]) * 16)
+            self.assertEqual(_pkcs7_pad(b"a" * 15), b"a" * 15 + b"\x01")
+            self.assertEqual(_pkcs7_pad(b"a" * 16), b"a" * 16 + bytes([16]) * 16)
+            self.assertEqual(_pkcs7_pad(b"a" * 17), b"a" * 17 + bytes([15]) * 15)
+
+        def test_encrypt_report_roundtrip(self):
+            import base64
+            from unittest import mock
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+            events = [share_event("success", {"src": "link", "link_id": "1", "h_src": "x"}, "sid", 100)]
+            with mock.patch.object(os, "urandom", return_value=bytes.fromhex("0011223344556677")) as rand:
+                data, key, sid, time_value = encrypt_report(events, "1700000000")
+                rand.assert_called_once_with(8)
+            self.assertEqual(time_value, "1700000000")
+            self.assertTrue(data.endswith("\n") and key.endswith("\n"))
+            self.assertTrue(all(len(line) <= 76 for line in data.splitlines()))
+            self.assertEqual(len(base64.b64decode(key)), 128)
+            self.assertEqual(sid, hashlib.md5((key + time_value).encode()).hexdigest()
+                             + hashlib.md5(data.encode()).hexdigest())
+            decryptor = Cipher(algorithms.AES(b"0011223344556677"), modes.CBC(b"abcdefghijklmnop")).decryptor()
+            raw = base64.b64decode(data)
+            self.assertEqual(len(raw) % 16, 0)
+            padded = decryptor.update(raw) + decryptor.finalize()
+            pad_len = padded[-1]
+            self.assertTrue(1 <= pad_len <= 16)
+            self.assertEqual(padded[-pad_len:], bytes([pad_len]) * pad_len)
+            self.assertEqual(json.loads(gzip.decompress(padded[:-pad_len]).decode("utf-8")), {"events": events})
 
         def test_read_sign_history(self):
             class C:
