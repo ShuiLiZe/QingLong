@@ -90,7 +90,7 @@ python3 O站每日任务.py --ego
 
 ### 本机自建求解器（Docker 拉不到镜像时）
 
-`flaresolverr/flaresolverr` 镜像在国内 VPS 常被墙。可直接在**青龙宿主机**上用系统 Chromium 起一个轻量求解器（已并入 `O站每日任务.py --solver`，原 fs_mini.py），出口 IP 与青龙一致，`cf_clearance` 才有效：
+`flaresolverr/flaresolverr` 镜像在国内 VPS 常被墙。可直接在**青龙宿主机**上用系统 Chromium 起一个轻量求解器（已并入 `O站每日任务.py --solver`，原 fs_mini.py；按需启动 Chromium、空闲 45 秒自动回收），出口 IP 与青龙一致，`cf_clearance` 才有效：
 
 ```bash
 # 宿主机 Debian 12
@@ -119,11 +119,11 @@ curl -s http://127.0.0.1:8191/            # {"status":"ok","message":"flaresolve
 ```
 
 同时把同一个值写进青龙环境变量 `OPENORIGIN_SOLVER_TOKEN`（脚本请求求解器时带 `X-Solver-Token` 头）。
-`O站每日任务.py --solver` 还做了：只允许白名单主机（默认 `openorigin.link`、`tekqart.com`，其余 host 返回 400）、单浏览器锁 + 120 秒挂死自动 `os._exit(2)` 由 systemd 拉起、`_url_ok` 校验 https。
+`O站每日任务.py --solver` 还做了：只允许白名单主机（默认 `openorigin.link`、`tekqart.com`，其余 host 返回 400）、单浏览器锁 + 120 秒挂死自动 `os._exit(2)` 由 systemd 拉起、`_url_ok` 校验 https；首个请求才懒启动 Chromium，空闲 45 秒（`IDLE_TTL` 可调，`<=0` 禁用）自动关闭并清理进程组/cgroup 子进程。
 
 `BIND=192.168.32.1` 只绑到 Docker 网关，公网访问不到 8191。青龙在 Docker 里，访问宿主机用**容器网关 IP**（如 `http://192.168.32.1:8191`），写进环境变量 `OPENORIGIN_FLARESOLVERR`。8191 端口不要映射到公网。
 
-`O站每日任务.py --solver` 用常驻单 Chromium + 页面内 `fetch`（AJAX）提交 `/actions/community`：纯 HTTP 客户端的 POST 会被 `cf-mitigated: challenge` 拦，浏览器导航式提交又只回 `unread` 不记经验；只有带 `X-Requested-With: XMLHttpRequest` 的 fetch 才真正入账在线/阅读。每次请求约 3 秒。
+`O站每日任务.py --solver` 用按需启动的单 Chromium + 页面内 `fetch`（AJAX）提交 `/actions/community`：纯 HTTP 客户端的 POST 会被 `cf-mitigated: challenge` 拦，浏览器导航式提交又只回 `unread` 不记经验；只有带 `X-Requested-With: XMLHttpRequest` 的 fetch 才真正入账在线/阅读。每次请求约 3 秒。
 
 主脚本运行前取 `openorigin_daily.lock` 文件锁（`OPENORIGIN_LOCK` 可改路径），另一个实例在跑时直接跳过；deadline 会传进候选贴枚举（不会超时后还翻页）；在线任务每 30 秒打一行 `在线挂机：已 30 秒（00:30），在线 12/60 分钟，阅读 3/10 篇`；结尾打印一行 `运行摘要：在线=60/60 阅读=10/10 耗时=…s 结果=达标`。
 
